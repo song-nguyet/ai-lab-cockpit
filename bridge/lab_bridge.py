@@ -26,8 +26,10 @@ import argparse
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
+import posixpath
 import queue
 import re
 import shlex
@@ -58,6 +60,275 @@ MAX_BODY = 1_048_576
 MAX_JOBS = 200
 LOG_TAIL_DEFAULT = 24_000
 CHAT_TIMEOUT = 300
+
+ALLOWED_BINARIES = frozenset({
+    "echo",
+    "pwd",
+    "ls",
+    "date",
+    "uname",
+    "uptime",
+    "df",
+    "free",
+    "nproc",
+    "wc",
+    "head",
+    "tail",
+    "python",
+    "python3",
+    "pytest",
+    "nvidia-smi",
+    "git",
+    "true",
+    "false",
+    "sleep",
+})
+
+_SHELL_META_TOKENS = (
+    "&&", "||", "$(", "${", ";", "|", "&", "`", ">", "<", "\n", "\r", "\x00",
+)
+
+_DESTRUCTIVE_BINARIES = frozenset({
+    "rm", "rmdir", "shred", "unlink", "wipe",
+    "dd", "mkfs", "fdisk", "parted", "sfdisk", "gdisk",
+    "sudo", "su", "doas", "pkexec",
+    "curl", "wget", "nc", "ncat", "netcat", "socat",
+    "scp", "sftp", "rsync", "ssh", "ftp", "telnet",
+    "shutdown", "reboot", "poweroff", "halt",
+    "kill", "pkill", "killall",
+    "chown", "chgrp", "crontab", "systemctl",
+    "iptables", "ip6tables", "nft", "ufw",
+    "mount", "umount",
+    "apt", "apt-get", "pkg",
+})
+
+_DESTRUCTIVE_GIT_SUBCOMMANDS = frozenset({
+    "push", "clean", "reset", "rebase", "filter-branch", "prune", "remote",
+})
+
+_NON_HUMAN_APPROVER_TOKENS = frozenset({
+    "autoagent", "agent", "bot", "llm", "ai", "system",
+    "self", "auto", "autonomous", "assistant", "copilot",
+    "model", "daemon", "script", "automation", "chatbot",
+    "cron", "machine", "gpt", "claude", "gemini", "hermes",
+    "nobody", "anonymous", "unknown", "none", "null", "true", "false",
+})
+
+_NON_HUMAN_APPROVER_SUBSTRINGS = (
+    "autoagent", "autonomous", "chatbot", "copilot", "llm",
+)
+
+
+class PayloadTooLargeError(Exception):
+    """Raised when an HTTP request body exceeds MAX_BODY (HTTP 413)."""
+
+
+class ForbiddenError(Exception):
+    """Raised when an action fails the human-approval security gate (HTTP 403)."""
+
+
+def _is_loopback_host(host: str) -> bool:
+    h = (host or "").strip().lower()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    if h == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    if getattr(addr, "ipv4_mapped", None) is not None:
+        return False
+    return bool(addr.is_loopback)
+
+
+def _shell_opt_in_enabled() -> bool:
+    return os.environ.get("AI_LAB_ALLOW_SHELL", "") == "1"
+
+
+def _command_segments(command: str) -> list[list[str]]:
+    """Split a command string into sub-command token lists for policy checks."""
+    parts = re.split(r"(?:&&|\|\||[;|&`\n\r]|\$\(|\(|\))", command)
+    segments: list[list[str]] = []
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            tokens = shlex.split(part, posix=True)
+        except ValueError:
+            tokens = [tok.strip("\"'") for tok in part.split() if tok.strip("\"'")]
+        if tokens:
+            segments.append(tokens)
+    return segments
+
+
+def _strip_env_prefix(tokens: list[str]) -> list[str]:
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "env":
+            idx += 1
+            continue
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tok):
+            idx += 1
+            continue
+        break
+    return tokens[idx:]
+
+
+def _destructive_reason(command: str) -> str | None:
+    """Return a reason string if command is destructive or external (BR-02)."""
+    for raw_tokens in _command_segments(command):
+        tokens = _strip_env_prefix(raw_tokens)
+        if not tokens:
+            continue
+        exe = os.path.basename(tokens[0]).lower()
+        rest = tokens[1:]
+        if exe in _DESTRUCTIVE_BINARIES or exe.startswith("mkfs."):
+            return f"command '{exe}' requires human approval"
+        if exe == "xargs":
+            for arg in rest:
+                base = os.path.basename(arg).lower()
+                if base in _DESTRUCTIVE_BINARIES or base.startswith("mkfs."):
+                    return f"xargs '{base}' requires human approval"
+        if exe == "chmod":
+            for arg in rest:
+                if arg == "--":
+                    break
+                if arg == "--recursive" or re.fullmatch(r"-[A-Za-z]*R[A-Za-z]*", arg):
+                    return "recursive 'chmod -R' requires human approval"
+        if exe == "git":
+            i = 0
+            while i < len(rest):
+                tok = rest[i]
+                if tok in {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}:
+                    i += 2
+                    continue
+                if tok.startswith("-"):
+                    i += 1
+                    continue
+                sub = tok.lower()
+                if sub in _DESTRUCTIVE_GIT_SUBCOMMANDS:
+                    return f"'git {sub}' requires human approval"
+                if sub == "branch" and any(a in {"-D", "--delete"} for a in rest[i + 1:]):
+                    return "'git branch -D' requires human approval"
+                break
+        if exe == "find":
+            if any(a in {"-delete", "-exec", "-execdir", "-ok", "-okdir"} for a in rest):
+                return "mutating/exec 'find' requires human approval"
+    return None
+
+
+def _verify_human_approval(approval_granted: Any, approver: Any) -> tuple[bool, str]:
+    """Fail-closed human approval check for BR-02."""
+    if approval_granted is not True:
+        return False, "explicit human approval required (approval_granted=true)"
+    if not isinstance(approver, str):
+        return False, "non-empty human approver string required"
+    name = approver.strip()
+    if not name:
+        return False, "non-empty human approver string required"
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._@ -]{0,127}", name) or not re.search(r"[A-Za-z]", name):
+        return False, "invalid approver identifier"
+    norm = name.lower()
+    compact = re.sub(r"[^a-z0-9]+", "", norm)
+    tokens = [t for t in re.split(r"[^a-z0-9]+", norm) if t]
+    if any(sub in compact for sub in _NON_HUMAN_APPROVER_SUBSTRINGS):
+        return False, f"non-human approver rejected: {name!r}"
+    if any(tok in _NON_HUMAN_APPROVER_TOKENS for tok in tokens):
+        return False, f"non-human approver rejected: {name!r}"
+    raw_allow = os.environ.get("AI_LAB_ALLOWED_APPROVERS", "").strip()
+    if raw_allow:
+        allowed = {item.strip().lower() for item in raw_allow.split(",") if item.strip()}
+        if not allowed or norm not in allowed:
+            return False, f"approver {name!r} is not in AI_LAB_ALLOWED_APPROVERS"
+    return True, name
+
+
+def _validate_command(command: str) -> list[str] | None:
+    """Validate command for BR-01.
+
+    Returns parsed argv list for shell=False execution, or None only when
+    AI_LAB_ALLOW_SHELL=1 is explicitly set.
+    """
+    if not command or not command.strip():
+        raise ValueError("command is required")
+    if "\x00" in command:
+        raise ValueError("command must not contain null bytes")
+    if _shell_opt_in_enabled():
+        return None
+    for tok in _SHELL_META_TOKENS:
+        if tok in command:
+            raise ValueError(
+                f"shell metacharacter {tok!r} is not allowed "
+                "(set AI_LAB_ALLOW_SHELL=1 to opt in to raw shell mode)"
+            )
+    try:
+        argv = shlex.split(command, posix=True)
+    except ValueError as exc:
+        raise ValueError(f"invalid command syntax: {exc}")
+    if not argv:
+        raise ValueError("command is required")
+    exe = argv[0]
+    if "/" in exe or "\\" in exe or exe.startswith("-") or "=" in exe:
+        raise ValueError(f"command binary is not allowed: {exe!r}")
+    if exe not in ALLOWED_BINARIES:
+        raise ValueError(
+            f"command binary {exe!r} is not in allowlist "
+            "(set AI_LAB_ALLOW_SHELL=1 to opt in to raw shell mode)"
+        )
+    if exe in {"python", "python3"}:
+        for arg in argv[1:]:
+            if arg in {"--", "-m"}:
+                break
+            if arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]:
+                raise ValueError(
+                    "inline python -c is not allowed without AI_LAB_ALLOW_SHELL=1"
+                )
+            if not arg.startswith("-"):
+                break
+    return argv
+
+
+def _validate_hermes_subpath(raw_path: str) -> str:
+    """Normalize and strictly validate /api/hermes/* subpath (BR-05)."""
+    if not raw_path.startswith("/api/hermes/"):
+        raise ValueError("invalid hermes proxy path")
+    raw_sub = raw_path[len("/api/hermes"):]
+    if not raw_sub.startswith("/"):
+        raise ValueError("invalid hermes proxy path")
+    if "\x00" in raw_sub or "\\" in raw_sub or "//" in raw_sub:
+        raise ValueError("invalid hermes proxy path")
+    lower_raw = raw_sub.lower()
+    if "%00" in lower_raw or "%2f" in lower_raw or "%5c" in lower_raw:
+        raise ValueError("invalid hermes proxy path")
+    decoded = raw_sub
+    for _ in range(4):
+        nxt = urllib.parse.unquote(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+        if "\x00" in decoded or "\\" in decoded or "//" in decoded:
+            raise ValueError("invalid hermes proxy path")
+    else:
+        raise ValueError("invalid hermes proxy path")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in decoded):
+        raise ValueError("invalid hermes proxy path")
+    if ".." in decoded:
+        raise ValueError("path traversal rejected in hermes proxy path")
+    if decoded.endswith("/"):
+        decoded = decoded[:-1]
+    segments = decoded.lstrip("/").split("/")
+    if not decoded.startswith("/") or not segments or any(seg in {"", ".", ".."} for seg in segments):
+        raise ValueError("invalid hermes proxy path")
+    normalized = posixpath.normpath(decoded)
+    if not normalized.startswith("/") or normalized != decoded:
+        raise ValueError("invalid hermes proxy path")
+    for seg in segments:
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", seg):
+            raise ValueError("invalid hermes proxy path")
+    return normalized
 
 
 # --------------------------------------------------------------------------- #
@@ -100,12 +371,15 @@ def _hermes_key() -> str:
 def _skill_versions(name: str) -> list[tuple[int, Path]]:
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,40}", name or ""):
         return []
+    skills_root = SKILLS_HOME.resolve()
     root = SKILLS_HOME / name
-    if not root.is_dir():
+    if root.is_symlink() or not root.is_dir():
+        return []
+    if not root.resolve().is_relative_to(skills_root):
         return []
     versions: list[tuple[int, Path]] = []
     for entry in root.iterdir():
-        if entry.is_dir() and re.fullmatch(r"v\d+", entry.name):
+        if entry.is_dir() and not entry.is_symlink() and re.fullmatch(r"v\d+", entry.name):
             versions.append((int(entry.name[1:]), entry))
     return sorted(versions, reverse=True)
 
@@ -143,15 +417,18 @@ def read_skill(name: str) -> tuple[str, str]:
     if not versions:
         raise KeyError(name)
     version, path = versions[0]
+    skills_root = SKILLS_HOME.resolve()
     runtime = path / "SKILL.compact.md"
     source = runtime if runtime.is_file() else path / "SKILL.md"
+    if source.is_symlink() or not source.resolve().is_relative_to(skills_root):
+        raise KeyError(name)
     text = source.read_text(encoding="utf-8", errors="replace")
     return f"v{version}", text[:20000]
 
 
 def default_config() -> dict[str, Any]:
     return {
-        "host": "0.0.0.0",
+        "host": "127.0.0.1",
         "port": 8788,
         "token": base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip("="),
         "hermes": {
@@ -412,6 +689,8 @@ class Job:
     exit_code: int | None = None
     error: str = ""
     log_path: str = ""
+    cwd: str = ""
+    approved_by: str = ""
     proc: subprocess.Popen | None = field(default=None, repr=False, compare=False)
 
     def public(self) -> dict[str, Any]:
@@ -439,6 +718,10 @@ class Job:
         data = self.public()
         data.pop("log_bytes", None)
         data["log_path"] = self.log_path
+        if self.cwd:
+            data["cwd"] = self.cwd
+        if self.approved_by:
+            data["approved_by"] = self.approved_by
         return data
 
     @classmethod
@@ -452,6 +735,8 @@ class Job:
             started_at=data.get("started_at"), finished_at=data.get("finished_at"),
             exit_code=data.get("exit_code"), error=str(data.get("error", "")),
             log_path=str(data.get("log_path", "")),
+            cwd=str(data.get("cwd", "")),
+            approved_by=str(data.get("approved_by", "")),
         )
 
 
@@ -503,17 +788,41 @@ class JobManager:
 
     # -- API ----------------------------------------------------------------- #
 
-    def create(self, title: str, command: str, target: str, timeout_sec: int) -> Job:
+    def create(self, title: str, command: str, target: str, timeout_sec: int, *,
+               cwd: str = "", approval_granted: Any = False, approver: Any = "") -> Job:
         if target not in {"cpu", "gpu"}:
             raise ValueError("target must be cpu or gpu")
+        cleaned_cmd = command.strip()
+        if not cleaned_cmd:
+            raise ValueError("command is required")
+        if len(cleaned_cmd) > 8000:
+            raise ValueError("command is too long (max 8000 chars)")
+        # BR-02: Fail closed with 403 for destructive/external commands without human approval.
+        reason = _destructive_reason(cleaned_cmd)
+        approved_by = ""
+        if reason is not None:
+            ok, detail = _verify_human_approval(approval_granted, approver)
+            if not ok:
+                raise ForbiddenError(f"{reason}: {detail}")
+            approved_by = detail
+        # BR-01: Validate command against allowlist + metacharacters unless AI_LAB_ALLOW_SHELL=1.
+        _validate_command(cleaned_cmd)
+        cleaned_cwd = ""
+        if cwd:
+            if not isinstance(cwd, str):
+                raise ValueError("cwd must be a string")
+            cleaned_cwd = cwd.strip()
+            if target == "cpu" and cleaned_cwd:
+                self._resolve_cpu_workdir(cleaned_cwd)
         jobs_cfg = self.cfg.get("jobs", {})
         default_timeout = int(jobs_cfg.get("default_timeout_sec", 3600))
         max_timeout = int(jobs_cfg.get("max_timeout_sec", 86400))
         timeout_sec = max(10, min(int(timeout_sec or default_timeout), max_timeout))
         job_id = "exp_" + uuid.uuid4().hex[:12]
         job = Job(id=job_id, title=title.strip()[:120] or "Untitled experiment",
-                  command=command.strip(), target=target, timeout_sec=timeout_sec,
-                  log_path=str(self.logs / f"{job_id}.log"))
+                  command=cleaned_cmd, target=target, timeout_sec=timeout_sec,
+                  log_path=str(self.logs / f"{job_id}.log"),
+                  cwd=cleaned_cwd, approved_by=approved_by)
         with self.lock:
             self.jobs[job.id] = job
             self.order.append(job.id)
@@ -598,26 +907,82 @@ class JobManager:
                 self.running.pop(job_id, None)
                 self.queue.task_done()
 
-    def _command_for(self, job: Job) -> list[str]:
+    def _resolve_cpu_workdir(self, sub_cwd: str = "") -> Path:
+        raw = str(self.cfg.get("cpu", {}).get("workdir") or (Path.home() / "ai-lab")).strip()
+        if not raw or "\x00" in raw:
+            raise ValueError("invalid cpu.workdir")
+        expanded = Path(raw).expanduser()
+        if not expanded.is_absolute():
+            raise ValueError("cpu.workdir must be an absolute path")
+        if ".." in expanded.parts:
+            raise ValueError("cpu.workdir must not contain '..'")
+        if expanded.is_symlink():
+            raise ValueError("cpu.workdir must not be a symlink")
+        if expanded.exists() and not expanded.is_dir():
+            raise ValueError("cpu.workdir exists and is not a directory")
+        base_workdir = expanded.resolve()
+        if base_workdir == Path(base_workdir.anchor):
+            raise ValueError("cpu.workdir cannot be filesystem root")
+        base_workdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        final_base = expanded.resolve()
+        if final_base != base_workdir or not final_base.is_dir():
+            raise ValueError("cpu.workdir validation failed")
+        if not sub_cwd:
+            return final_base
+        if "\x00" in sub_cwd:
+            raise ValueError("invalid cwd")
+        rel = Path(sub_cwd)
+        if ".." in rel.parts:
+            raise ValueError("cwd escapes cpu.workdir")
+        candidate = (rel if rel.is_absolute() else (final_base / rel))
+        if candidate.is_symlink():
+            raise ValueError("cwd must not be a symlink")
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(final_base):
+            raise ValueError("cwd escapes cpu.workdir")
+        if resolved.exists() and not resolved.is_dir():
+            raise ValueError("cwd exists and is not a directory")
+        resolved.mkdir(mode=0o700, parents=True, exist_ok=True)
+        final_target = candidate.resolve()
+        if final_target != resolved or not final_target.is_relative_to(final_base):
+            raise ValueError("cwd validation failed")
+        return final_target
+
+    def _command_and_cwd_for(self, job: Job) -> tuple[list[str], str | None]:
+        # Re-check BR-02 and BR-01 right before dispatch (defense in depth).
+        reason = _destructive_reason(job.command)
+        if reason is not None and not job.approved_by:
+            raise ForbiddenError(f"{reason}: explicit human approval required")
+        argv = _validate_command(job.command)
         if job.target == "gpu":
             gpu = self.cfg.get("gpu", {})
             host = str(gpu.get("ssh_host", "")).strip()
             if not host:
                 raise ValueError("GPU target is not configured: set gpu.ssh_host in bridge.json")
+            if host.startswith("-") or any(ch.isspace() for ch in host):
+                raise ValueError("invalid gpu.ssh_host")
             user = str(gpu.get("ssh_user", "")).strip()
+            if user and (user.startswith("-") or any(ch.isspace() for ch in user)):
+                raise ValueError("invalid gpu.ssh_user")
             dest = f"{user}@{host}" if user else host
             port = int(gpu.get("ssh_port", 22) or 22)
+            if not (1 <= port <= 65535):
+                raise ValueError("invalid gpu.ssh_port")
             workdir = str(gpu.get("workdir", "~/ai-lab"))
-            remote = f"cd {shlex.quote(workdir)} && {job.command}"
-            return [
+            remote_cmd = job.command if argv is None else shlex.join(argv)
+            remote = f"cd {shlex.quote(workdir)} && {remote_cmd}"
+            return ([
                 "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
                 "-p", str(port), dest, "--", "bash", "-lc", remote,
-            ]
-        shell = str(self.cfg.get("cpu", {}).get("shell", "/bin/bash"))
-        workdir = str(self.cfg.get("cpu", {}).get("workdir", str(Path.home() / "ai-lab")))
-        if not Path(workdir).is_dir():
-            workdir = str(Path.home())
-        return [shell, "-lc", job.command]
+            ], None)
+        workdir = self._resolve_cpu_workdir(job.cwd)
+        if argv is None:
+            shell = str(self.cfg.get("cpu", {}).get("shell", "/bin/bash"))
+            return [shell, "-lc", job.command], str(workdir)
+        return argv, str(workdir)
+
+    def _command_for(self, job: Job) -> list[str]:
+        return self._command_and_cwd_for(job)[0]
 
     def _append(self, job: Job, text: str) -> None:
         try:
@@ -634,11 +999,12 @@ class JobManager:
             job.proc = None
             self.running[job.id] = job
             self._save()
+        approval_line = f"# approved_by: {job.approved_by}\n" if job.approved_by else ""
         self._append(job, f"# {job.title}\n# id: {job.id}\n# target: {job.target}\n"
-                          f"# started: {_now_iso()}\n# command:\n{job.command}\n\n")
+                          f"# started: {_now_iso()}\n{approval_line}# command:\n{job.command}\n\n")
         try:
-            argv = self._command_for(job)
-        except ValueError as exc:
+            argv, cwd = self._command_and_cwd_for(job)
+        except (ValueError, ForbiddenError) as exc:
             with self.lock:
                 job.status = "failed"
                 job.error = str(exc)
@@ -649,6 +1015,7 @@ class JobManager:
         try:
             proc = subprocess.Popen(
                 argv,
+                cwd=cwd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
@@ -1018,6 +1385,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         try:
             self.wfile.write(body)
@@ -1028,28 +1397,49 @@ class Handler(BaseHTTPRequestHandler):
         self._send(status, json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
     def _error(self, status: int, message: str) -> None:
+        # Close HTTP/1.1 keep-alive connections if an unread request body may remain.
+        if not getattr(self, "_body_read", False):
+            raw_cl = (self.headers.get("Content-Length") or "0").strip()
+            if raw_cl != "0" or self.headers.get("Transfer-Encoding"):
+                self.close_connection = True
         self._json(status, {"ok": False, "error": message})
 
     def _authorized(self) -> bool:
         header = self.headers.get("Authorization", "")
-        token = header[7:].strip() if header.lower().startswith("bearer ") else ""
-        expected = self.bridge.token
-        if not expected:
+        if not header.lower().startswith("bearer "):
             return False
-        if not hmac.compare_digest(token.encode(), expected.encode()):
+        token = header[7:]
+        expected = self.bridge.token
+        if not expected or not expected.strip() or not token:
+            return False
+        if not hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
             return False
         return True
 
-    def _body(self) -> dict[str, Any]:
+    def _content_length(self) -> int:
+        if self.headers.get("Transfer-Encoding"):
+            raise ValueError("Transfer-Encoding is not supported")
+        values = self.headers.get_all("Content-Length") or []
+        if len(values) > 1:
+            raise ValueError("multiple Content-Length headers")
+        raw_cl = values[0] if values else "0"
         try:
-            length = int(self.headers.get("Content-Length", "0") or 0)
+            length = int(raw_cl or 0)
         except ValueError:
             raise ValueError("invalid Content-Length")
-        if length <= 0:
-            return {}
+        if length < 0:
+            raise ValueError("invalid Content-Length")
         if length > MAX_BODY:
-            raise ValueError("request body too large")
+            raise PayloadTooLargeError(f"request body too large (max {MAX_BODY} bytes)")
+        return length
+
+    def _body(self) -> dict[str, Any]:
+        length = self._content_length()
+        if length == 0:
+            self._body_read = True
+            return {}
         raw = self.rfile.read(length)
+        self._body_read = True
         try:
             data = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -1058,9 +1448,10 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("request body must be a JSON object")
         return data
 
-    def _path(self) -> tuple[str, dict[str, list[str]]]:
+    def _path(self) -> tuple[str, str, dict[str, list[str]]]:
         parsed = urllib.parse.urlparse(self.path)
-        return parsed.path.rstrip("/") or "/", urllib.parse.parse_qs(parsed.query)
+        raw_path = parsed.path
+        return raw_path, (raw_path.rstrip("/") or "/"), urllib.parse.parse_qs(parsed.query)
 
     # -- methods ------------------------------------------------------------ #
 
@@ -1080,13 +1471,17 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _dispatch(self, method: str) -> None:
+        self._body_read = False
         try:
-            path, query = self._path()
+            raw_path, path, query = self._path()
             if path == "/health":
                 self._json(200, {"ok": True, "service": "ai-lab-bridge", "version": VERSION})
                 return
             if not self._authorized():
                 self._error(401, "invalid or missing bearer token")
+                return
+            if raw_path.startswith("/api/hermes/") and method in {"GET", "POST"}:
+                self._proxy_hermes(method, raw_path)
                 return
             if path == "/api/lab/status" and method == "GET":
                 self._json(200, self.bridge.status())
@@ -1157,10 +1552,12 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self._json(200, {"ok": True, "cancelled": changed})
                 return
-            if path.startswith("/api/hermes/") and method in {"GET", "POST"}:
-                self._proxy_hermes(method, path)
-                return
             self._error(404, "not found")
+        except PayloadTooLargeError as exc:
+            self.close_connection = True
+            self._error(413, str(exc))
+        except ForbiddenError as exc:
+            self._error(403, str(exc))
         except ValueError as exc:
             self._error(400, str(exc))
         except HermesError as exc:
@@ -1190,7 +1587,13 @@ class Handler(BaseHTTPRequestHandler):
             cleaned.append({"role": role, "content": content})
         if not cleaned:
             raise ValueError("no usable messages")
-        skill_name = str(body.get("skill", "")).strip()
+        raw_skill = body.get("skill")
+        if raw_skill is None:
+            skill_name = ""
+        elif isinstance(raw_skill, str):
+            skill_name = raw_skill.strip()
+        else:
+            raise ValueError("skill must be a string")
         skill_version = None
         if skill_name:
             try:
@@ -1235,30 +1638,49 @@ class Handler(BaseHTTPRequestHandler):
     def _create_experiment(self) -> None:
         body = self._body()
         title = str(body.get("title", "")).strip()
-        command = str(body.get("command", "")).strip()
+        raw_cmd = body.get("command", "")
+        if not isinstance(raw_cmd, str):
+            raise ValueError("command must be a string")
+        command = raw_cmd.strip()
         target = str(body.get("target", "cpu")).strip().lower()
         timeout_sec = int(body.get("timeout_sec", 0) or 0)
+        raw_cwd = body.get("cwd")
+        if raw_cwd is None:
+            cwd = ""
+        elif isinstance(raw_cwd, str):
+            cwd = raw_cwd.strip()
+        else:
+            raise ValueError("cwd must be a string")
         if not command:
             raise ValueError("command is required")
         if len(command) > 8000:
             raise ValueError("command is too long (max 8000 chars)")
-        job = self.bridge.jobs.create(title, command, target, timeout_sec)
+        job = self.bridge.jobs.create(
+            title, command, target, timeout_sec,
+            cwd=cwd,
+            approval_granted=body.get("approval_granted", False),
+            approver=body.get("approver", ""),
+        )
         self._json(201, {"ok": True, "experiment": job.public()})
 
-    def _proxy_hermes(self, method: str, path: str) -> None:
-        target = self.bridge.hermes.base + path[len("/api/hermes"):]
+    def _proxy_hermes(self, method: str, raw_path: str) -> None:
+        subpath = _validate_hermes_subpath(raw_path)
+        base = self.bridge.hermes.base
+        target = base + subpath
+        base_parts = urllib.parse.urlparse(base)
+        target_parts = urllib.parse.urlparse(target)
+        if (target_parts.scheme, target_parts.netloc) != (base_parts.scheme, base_parts.netloc):
+            raise ValueError("invalid hermes proxy target")
         data = None
         headers = {"Accept": "application/json", "User-Agent": f"ai-lab-bridge/{VERSION}"}
         if self.bridge.hermes.key:
             headers["Authorization"] = "Bearer " + self.bridge.hermes.key
         if method == "POST":
-            try:
-                length = int(self.headers.get("Content-Length", "0") or 0)
-            except ValueError:
-                raise ValueError("invalid Content-Length")
-            if 0 < length <= MAX_BODY:
+            length = self._content_length()
+            if length > 0:
                 data = self.rfile.read(length)
                 headers["Content-Type"] = "application/json"
+            self._body_read = True
         req = urllib.request.Request(target, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=CHAT_TIMEOUT) as resp:
@@ -1279,6 +1701,11 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, address: tuple[str, int], bridge: Bridge) -> None:
+        bind_host = str(address[0])
+        if not _is_loopback_host(bind_host) and not bridge.token.strip():
+            raise ValueError(
+                f"refusing to bind non-loopback host {bind_host!r} with an empty token"
+            )
         self.bridge = bridge
         handler = type("BoundHandler", (Handler,), {"bridge": bridge})
         super().__init__(address, handler)
@@ -1318,10 +1745,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.print_token:
         print(cfg.get("token", ""))
         return 0
-    server = Server((str(cfg.get("host", "0.0.0.0")), int(cfg.get("port", 8788))), bridge)
-    print(f"AI-Lab bridge {VERSION} on http://{cfg['host']}:{cfg['port']} "
+    bind_host = str(cfg.get("host") or "127.0.0.1").strip() or "127.0.0.1"
+    bind_port = int(cfg.get("port", 8788))
+    if not _is_loopback_host(bind_host) and not bridge.token.strip():
+        print(
+            f"error: refusing to bind non-loopback host {bind_host!r} with an empty token",
+            file=sys.stderr,
+        )
+        return 2
+    server = Server((bind_host, bind_port), bridge)
+    print(f"AI-Lab bridge {VERSION} on http://{bind_host}:{bind_port} "
           f"(config {args.config})", flush=True)
-    if not bridge.token:
+    if not bridge.token.strip():
         print("warning: empty token; set one before exposing the bridge", file=sys.stderr)
     try:
         server.serve_forever()
