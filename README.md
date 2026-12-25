@@ -26,7 +26,7 @@ notifications, including while the app is closed.
 ## Architecture
 
 ```text
-Android app ── HTTP + bearer token ──> lab_bridge.py :8787
+Android app ── HTTP + bearer token ──> lab_bridge.py :8788
                                            ├── Hermes gateway :8642
                                            ├── experiment queue (CPU / SSH GPU)
                                            ├── Ollama :11434 / vLLM :8000
@@ -90,7 +90,7 @@ Minimal config:
 ```json
 {
   "host": "0.0.0.0",
-  "port": 8787,
+  "port": 8788,
   "token": "long-random-token",
   "hermes": {
     "base_url": "http://127.0.0.1:8642",

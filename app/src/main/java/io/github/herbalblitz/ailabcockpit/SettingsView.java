@@ -43,7 +43,7 @@ public final class SettingsView implements MainActivity.Screen {
         LinearLayout connection = Ui.card(activity);
         connection.addView(Ui.label(activity, "BRIDGE CONNECTION"));
 
-        urlInput = field("Bridge URL", "http://100.x.x.x:8787", false);
+        urlInput = field("Bridge URL", "http://100.x.x.x:8788", false);
         Ui.margin(urlInput, 0, Ui.dp(activity, 10), 0, 0);
         connection.addView(urlInput, Ui.matchWrap());
 

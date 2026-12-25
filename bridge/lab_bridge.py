@@ -15,7 +15,7 @@ never leave the host except in the Authorization header of the upstream request.
 Usage:
     python3 lab_bridge.py --init          # write ~/.ai-lab-cockpit/bridge.json
     python3 lab_bridge.py                 # run with that config
-    python3 lab_bridge.py --config FILE --port 8787
+    python3 lab_bridge.py --config FILE --port 8788
 
 The API is documented in ../README.md. Python 3.11+; standard library only.
 """
@@ -152,7 +152,7 @@ def read_skill(name: str) -> tuple[str, str]:
 def default_config() -> dict[str, Any]:
     return {
         "host": "0.0.0.0",
-        "port": 8787,
+        "port": 8788,
         "token": base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip("="),
         "hermes": {
             "base_url": "http://127.0.0.1:8642",
@@ -1318,7 +1318,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.print_token:
         print(cfg.get("token", ""))
         return 0
-    server = Server((str(cfg.get("host", "0.0.0.0")), int(cfg.get("port", 8787))), bridge)
+    server = Server((str(cfg.get("host", "0.0.0.0")), int(cfg.get("port", 8788))), bridge)
     print(f"AI-Lab bridge {VERSION} on http://{cfg['host']}:{cfg['port']} "
           f"(config {args.config})", flush=True)
     if not bridge.token:

@@ -15,7 +15,7 @@ public final class Store {
     private static final String NOTIFY = "notify";
     private static final String LAST_ALERT = "last_alert";
     private static final String HISTORY = "chat_history";
-    private static final String DEFAULT_URL = "http://127.0.0.1:8787";
+    private static final String DEFAULT_URL = "http://127.0.0.1:8788";
 
     private final Context context;
     private final SharedPreferences prefs;

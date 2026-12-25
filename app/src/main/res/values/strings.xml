@@ -49,7 +49,7 @@
     <string name="settings_sub">Connect the phone to the lab bridge.</string>
     <string name="connection_title">BRIDGE CONNECTION</string>
     <string name="server_url">Bridge URL</string>
-    <string name="server_hint">http://100.x.x.x:8787</string>
+    <string name="server_hint">http://100.x.x.x:8788</string>
     <string name="api_key">Bridge token</string>
     <string name="api_key_hint">token from bridge.json</string>
     <string name="model_name">Hermes model (optional)</string>

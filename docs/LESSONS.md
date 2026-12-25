@@ -6,7 +6,7 @@ the first file to read when a session resumes.
 ## Repository layout
 
 - `app/` — native Android app (Java/XML, no Gradle, no AndroidX).
-- `bridge/lab_bridge.py` — dependency-free Python control plane on port 8787.
+- `bridge/lab_bridge.py` — dependency-free Python control plane on port 8788.
 - `build.sh` — compiles, dexes, aligns and signs the APK with `aapt2`, JDK 17,
   `r8.jar` and `apksigner.jar` from `tools/`.
 - `dist/AiLabCockpit-0.1.0.apk` — signed release APK.
@@ -34,7 +34,7 @@ JAVA_HOME=/usr/lib/jvm/java-17-openjdk-arm64 ./build.sh
 ## Bridge
 
 - Config: `~/.ai-lab-cockpit/bridge.json` (the token is secret, mode 600).
-- Start: `python3 bridge/lab_bridge.py` (defaults to port 8787).
+- Start: `python3 bridge/lab_bridge.py` (defaults to port 8788).
 - `/health` is intentionally unauthenticated. Everything under `/api/` needs
   `Authorization: Bearer <token>`; a missing or wrong token must return 401.
 - Endpoints: `GET /api/lab/status`, `GET /api/templates`, `GET /api/alerts`,
