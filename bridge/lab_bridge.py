@@ -768,10 +768,12 @@ class StackProbe:
 
     def _probe(self, hermes: dict[str, Any]) -> list[dict[str, Any]]:
         cfg = self.cfg
-        ollama = _probe_json(str(cfg.get("ollama_url", "")).rstrip("/") + "/api/tags")
-        vllm = _probe_json(str(cfg.get("vllm_url", "")).rstrip("/") + "/v1/models")
-        openhands_url = str(cfg.get("openhands_url", "")).rstrip("/")
-        openhands_http = _probe_json(openhands_url + "/")
+        ollama_url = str(cfg.get("ollama_url") or "").strip().rstrip("/")
+        vllm_url = str(cfg.get("vllm_url") or "").strip().rstrip("/")
+        openhands_url = str(cfg.get("openhands_url") or "").strip().rstrip("/")
+        ollama = _probe_json(f"{ollama_url}/api/tags" if ollama_url else "")
+        vllm = _probe_json(f"{vllm_url}/v1/models" if vllm_url else "")
+        openhands_http = _probe_json(f"{openhands_url}/" if openhands_url else "")
 
         ai_scientist_ok, ai_scientist_detail = self._dir(str(cfg.get("ai_scientist_dir", "")))
         evolver_ok, evolver_detail = self._dir(str(cfg.get("evolver_dir", "")))
