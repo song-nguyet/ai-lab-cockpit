@@ -1,0 +1,199 @@
+name: AI-Lab Cockpit CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-bridge-and-hygiene:
+    name: Bridge, shell, XML & repo hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check build.sh syntax
+        run: bash -n build.sh
+
+      - name: Compile-check bridge/lab_bridge.py
+        run: python3 -m py_compile bridge/lab_bridge.py
+
+      - name: Run bridge stdlib smoke tests (no external services)
+        run: |
+          python3 bridge/lab_bridge.py --help >/dev/null
+          python3 - <<'PY'
+          import importlib.util
+          import json
+          import os
+          import socket
+          import stat
+          import subprocess
+          import sys
+          import tempfile
+          import threading
+          import time
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+          bridge_path = Path("bridge/lab_bridge.py").resolve()
+          spec = importlib.util.spec_from_file_location("lab_bridge", bridge_path)
+          mod = importlib.util.module_from_spec(spec)
+          sys.modules[spec.name] = mod
+          spec.loader.exec_module(mod)
+
+          def free_port() -> int:
+              with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                  s.bind(("127.0.0.1", 0))
+                  return int(s.getsockname()[1])
+
+          def req_json(url: str, method: str = "GET", body=None, token: str = ""):
+              headers = {"Accept": "application/json"}
+              data = None
+              if token:
+                  headers["Authorization"] = f"Bearer {token}"
+              if body is not None:
+                  data = json.dumps(body).encode("utf-8")
+                  headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(req, timeout=5) as resp:
+                      return resp.status, json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as exc:
+                  return exc.code, json.loads(exc.read().decode("utf-8"))
+
+          with tempfile.TemporaryDirectory() as td:
+              home = Path(td)
+              init_cfg = home / "init.json"
+              subprocess.run(
+                  [sys.executable, str(bridge_path), "--init", "--config", str(init_cfg)],
+                  check=True,
+                  stdout=subprocess.DEVNULL,
+              )
+              assert init_cfg.is_file(), "--init did not create config file"
+              mode = stat.S_IMODE(init_cfg.stat().st_mode)
+              assert mode == 0o600, f"expected 0600 config mode, got {oct(mode)}"
+
+              cfg = mod.load_config(init_cfg, create=False)
+              closed_url = f"http://127.0.0.1:{free_port()}"
+              test_token = "ci-smoke-token"
+              cfg["token"] = test_token
+              cfg["hermes"]["base_url"] = closed_url
+              cfg["stack"]["ollama_url"] = closed_url
+              cfg["stack"]["vllm_url"] = closed_url
+              cfg["stack"]["openhands_url"] = closed_url
+              cfg["gpu"]["ssh_host"] = ""
+
+              env_backup = os.environ.get("AI_LAB_SKILLS")
+              os.environ["AI_LAB_SKILLS"] = str(home / "no-skills")
+              server = mod.Server(("127.0.0.1", 0), mod.Bridge(cfg, home))
+              thread = threading.Thread(target=server.serve_forever, daemon=True)
+              thread.start()
+              base = f"http://127.0.0.1:{server.server_address[1]}"
+              try:
+                  st, body = req_json(f"{base}/health")
+                  assert st == 200 and body.get("ok") is True and body.get("service") == "ai-lab-bridge", (st, body)
+
+                  st, _ = req_json(f"{base}/api/lab/status")
+                  assert st == 401, f"expected 401 without token, got {st}"
+
+                  st, _ = req_json(f"{base}/api/lab/status", token="wrong-token")
+                  assert st == 401, f"expected 401 with wrong token, got {st}"
+
+                  # Regression guard: down Hermes must not hide /api/lab/status behind 502.
+                  st, body = req_json(f"{base}/api/lab/status", token=test_token)
+                  assert st == 200 and body.get("ok") is True, (st, body)
+                  assert body["hermes"]["ok"] is False, body["hermes"]
+                  assert body["gpu"]["mode"] == "unconfigured", body["gpu"]
+
+                  st, body = req_json(f"{base}/api/templates", token=test_token)
+                  assert st == 200 and body.get("object") == "list", (st, body)
+
+                  st, body = req_json(f"{base}/api/skills", token=test_token)
+                  assert st == 200 and body.get("object") == "list", (st, body)
+
+                  # Unconfigured GPU job must fail honestly instead of pretending to run.
+                  st, body = req_json(
+                      f"{base}/api/experiments",
+                      method="POST",
+                      token=test_token,
+                      body={"title": "CI GPU guard", "command": "echo noop", "target": "gpu", "timeout_sec": 10},
+                  )
+                  assert st == 201 and body.get("ok") is True, (st, body)
+                  exp_id = body["experiment"]["id"]
+                  deadline = time.time() + 5.0
+                  while time.time() < deadline:
+                      st, job = req_json(f"{base}/api/experiments/{exp_id}", token=test_token)
+                      if job.get("status") in {"failed", "succeeded", "cancelled"}:
+                          break
+                      time.sleep(0.05)
+                  assert job.get("status") == "failed", job
+                  assert "not configured" in job.get("error", "").lower(), job
+              finally:
+                  server.shutdown()
+                  server.server_close()
+                  thread.join(timeout=5)
+                  if env_backup is None:
+                      os.environ.pop("AI_LAB_SKILLS", None)
+                  else:
+                      os.environ["AI_LAB_SKILLS"] = env_backup
+
+          print("lab_bridge smoke tests OK")
+          PY
+
+      - name: Validate Android XML well-formedness
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          xml_files = sorted(Path("app/src/main").rglob("*.xml"))
+          assert xml_files, "no Android XML files found"
+          for path in xml_files:
+              ET.parse(path)
+          print(f"XML parse OK ({len(xml_files)} files)")
+          PY
+
+      - name: Check tracked files for stray secrets, keystores, and bundled JARs
+        run: |
+          python3 - <<'PY'
+          import re
+          import subprocess
+          import zipfile
+          from pathlib import Path
+
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          forbidden = re.compile(
+              r"(^signing/|^tools/.*\.jar$|\.(jks|keystore|p12|pfx|key|pem|idsig)$|keystore\.properties$|(^|/)\.env($|\.(?!example$)))",
+              re.IGNORECASE,
+          )
+          bad = [p for p in tracked if forbidden.search(p)]
+          assert not bad, f"forbidden tracked files: {bad}"
+
+          for apk in sorted(p for p in tracked if p.lower().endswith(".apk")):
+              with zipfile.ZipFile(apk) as zf:
+                  corrupt = zf.testzip()
+                  assert corrupt is None, f"corrupt zip entry {corrupt} in {apk}"
+                  names = zf.namelist()
+                  assert "classes.dex" in names, f"missing classes.dex in {apk}"
+                  assert "AndroidManifest.xml" in names, f"missing AndroidManifest.xml in {apk}"
+                  leaked = [n for n in names if forbidden.search(n) or n.lower().endswith(".jar")]
+                  assert not leaked, f"unexpected files inside {apk}: {leaked}"
+          print(f"hygiene check OK ({len(tracked)} tracked files)")
+          PY
+
+# Optional / separate build note:
+# Android APK compilation via ./build.sh is intentionally not run in this workflow.
+# The repository does not commit tools/android-28.jar, tools/r8.jar, tools/apksigner.jar
+# (~88 MB, gitignored) or signing/ (keystore and keystore.properties, gitignored), and
+# docs/LESSONS.md notes that resource linking intentionally targets android-28.jar.
+# If you want CI APK builds later, add a separate job that installs Android API 28
+# platform + build-tools (providing aapt2, zipalign, d8/r8, apksigner), maps those jars
+# explicitly, and uses an ephemeral keystore for PR builds (never commit signing keys).
