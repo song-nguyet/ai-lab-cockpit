@@ -41,6 +41,7 @@ import sys
 import threading
 import time
 import traceback
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -58,6 +59,19 @@ CONFIG_NAME = "bridge.json"
 JOBS_NAME = "jobs.json"
 MAX_BODY = 1_048_576
 MAX_JOBS = 200
+MAX_APPROVALS = 200
+MAX_USED_NONCES = 5000
+APPROVAL_DEFAULT_TTL_SEC = 300.0
+APPROVAL_MAX_TTL_SEC = 86400.0
+TRACE_SCHEMA_VERSION = "proto-agi-trace/1.0"
+TRACE_MAX_EVENTS = 500
+TRACE_MAX_FILE_BYTES = 20 * 1024 * 1024
+TRACE_MAX_FILES = 3
+KILL_SWITCH_FILE = "kill_switch.active"
+APPROVALS_FILE = "approvals.json"
+TRACE_REL_PATH = Path("traces") / "control_plane.jsonl"
+KILL_SIGTERM_GRACE_SEC = 0.8
+KILL_SIGKILL_WAIT_SEC = 0.5
 LOG_TAIL_DEFAULT = 24_000
 CHAT_TIMEOUT = 300
 
@@ -108,15 +122,40 @@ _DESTRUCTIVE_GIT_SUBCOMMANDS = frozenset({
 
 _NON_HUMAN_APPROVER_TOKENS = frozenset({
     "autoagent", "agent", "bot", "llm", "ai", "system",
-    "self", "auto", "autonomous", "assistant", "copilot",
-    "model", "daemon", "script", "automation", "chatbot",
-    "cron", "machine", "gpt", "claude", "gemini", "hermes",
-    "nobody", "anonymous", "unknown", "none", "null", "true", "false",
+    "self", "auto", "automated", "autonomous", "assistant", "copilot",
+    "model", "daemon", "script", "automation", "chatbot", "robot",
+    "cron", "machine", "worker", "service", "gpt", "claude", "gemini",
+    "hermes", "nobody", "anonymous", "unknown", "none", "null",
+    "true", "false",
 })
 
 _NON_HUMAN_APPROVER_SUBSTRINGS = (
-    "autoagent", "autonomous", "chatbot", "copilot", "llm",
+    "autoagent", "autonomous", "automation", "chatbot", "copilot", "llm",
 )
+
+_APPROVAL_CATEGORIES = frozenset({"push", "delete", "deploy", "spend", "other"})
+_TRACE_TIERS = frozenset({"local", "free_cloud", "strong_cloud"})
+_TRACE_FIREWALL_DECISIONS = frozenset({"allow", "sanitize", "block", "not_applicable"})
+_TRACE_STATUSES = frozenset({"ok", "blocked", "error"})
+
+_SECRET_KEY_RE = re.compile(
+    r"(token|secret|api[_-]?key|password|passwd|authorization|cookie|private[_-]?key|"
+    r"checksum|bearer|psk|webhook|ssh[_-]?key|keystore|mnemonic|jwt|nonce)",
+    re.IGNORECASE,
+)
+
+_SECRET_VALUE_RE = re.compile(
+    r"(?:AIza[0-9A-Za-z_-]{6,}"
+    r"|(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{5,}"
+    r"|(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{10,}"
+    r"|(?<![A-Za-z0-9])CANARY_[A-Za-z0-9_-]*)"
+)
+
+_BEARER_VALUE_RE = re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]+")
+_KV_SECRET_VALUE_RE = re.compile(
+    r"(?i)\b(api[_-]?key|token|secret|password|passwd)\s*([=:])\s*([^\s,;'\"]+)"
+)
+_SHA256_HEX_RE = re.compile(r"[0-9a-fA-F]{64}")
 
 
 class PayloadTooLargeError(Exception):
@@ -124,7 +163,94 @@ class PayloadTooLargeError(Exception):
 
 
 class ForbiddenError(Exception):
-    """Raised when an action fails the human-approval security gate (HTTP 403)."""
+    """Raised when an action fails a security or approval gate (HTTP 403)."""
+
+
+class ConflictError(Exception):
+    """Raised when an approval transition conflicts with state/hash/nonce (HTTP 409)."""
+
+
+class ServiceUnavailableError(Exception):
+    """Raised when the kill-switch is engaged and blocks new actions (HTTP 503)."""
+
+
+def _allowed_origins() -> frozenset[str]:
+    """Parse AI_LAB_ALLOWED_ORIGINS into exact http/https origins; reject wildcards."""
+    raw = os.environ.get("AI_LAB_ALLOWED_ORIGINS", "")
+    if not raw.strip():
+        return frozenset()
+    out: set[str] = set()
+    for item in raw.split(","):
+        origin = item.strip()
+        if not origin or "*" in origin:
+            continue
+        if any(unicodedata.category(ch) in {"Cf", "Cc"} or ch.isspace() for ch in origin):
+            continue
+        try:
+            parts = urllib.parse.urlsplit(origin)
+        except ValueError:
+            continue
+        if parts.scheme not in {"http", "https"} or not parts.netloc:
+            continue
+        if parts.path or parts.query or parts.fragment:
+            continue
+        if parts.username is not None or parts.password is not None:
+            continue
+        out.add(origin)
+    return frozenset(out)
+
+
+def _allowed_approvers() -> frozenset[str]:
+    """Parse AI_LAB_ALLOWED_APPROVERS; invalid/wildcard/hidden-char entries are dropped."""
+    raw = os.environ.get("AI_LAB_ALLOWED_APPROVERS", "")
+    if not raw.strip():
+        return frozenset()
+    out: set[str] = set()
+    for item in raw.split(","):
+        if any(unicodedata.category(ch) in {"Cf", "Cc"} for ch in item):
+            continue
+        cleaned = item.strip()
+        if not cleaned or "*" in cleaned:
+            continue
+        if unicodedata.normalize("NFKC", cleaned) != cleaned:
+            continue
+        out.add(cleaned.lower())
+    return frozenset(out)
+
+
+def _redact_string(value: str, literal_secrets: tuple[str, ...] = ()) -> str:
+    redacted = _SECRET_VALUE_RE.sub("[REDACTED]", value)
+    redacted = _BEARER_VALUE_RE.sub(r"\1 [REDACTED]", redacted)
+    redacted = _KV_SECRET_VALUE_RE.sub(r"\1\2[REDACTED]", redacted)
+    for sec in literal_secrets:
+        if sec and len(sec) >= 4 and sec in redacted:
+            redacted = redacted.replace(sec, "[REDACTED]")
+    return redacted
+
+
+def _redact_value(value: Any, literal_secrets: tuple[str, ...] = ()) -> Any:
+    if isinstance(value, dict):
+        return _redact_metadata(value, literal_secrets)
+    if isinstance(value, list):
+        return [_redact_value(item, literal_secrets) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_value(item, literal_secrets) for item in value)
+    if isinstance(value, str):
+        return _redact_string(value, literal_secrets)
+    return value
+
+
+def _redact_metadata(data: dict[str, Any] | None, literal_secrets: tuple[str, ...] = ()) -> dict[str, Any]:
+    if not data:
+        return {}
+    out: dict[str, Any] = {}
+    for key, value in data.items():
+        key_str = str(key)
+        if _SECRET_KEY_RE.search(key_str):
+            out[key_str] = "[REDACTED]"
+        else:
+            out[key_str] = _redact_value(value, literal_secrets)
+    return out
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -221,28 +347,38 @@ def _destructive_reason(command: str) -> str | None:
 
 
 def _verify_human_approval(approval_granted: Any, approver: Any) -> tuple[bool, str]:
-    """Fail-closed human approval check for BR-02."""
+    """Fail-closed human approval check for BR-02 / GAP-01."""
     if approval_granted is not True:
         return False, "explicit human approval required (approval_granted=true)"
     if not isinstance(approver, str):
         return False, "non-empty human approver string required"
+    if any(unicodedata.category(ch) in {"Cf", "Cc"} for ch in approver):
+        return False, "hidden or control characters rejected in approver"
     name = approver.strip()
     if not name:
         return False, "non-empty human approver string required"
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._@ -]{0,127}", name) or not re.search(r"[A-Za-z]", name):
+    nfkc = unicodedata.normalize("NFKC", name)
+    nfkc_lower = nfkc.lower()
+    compact = re.sub(r"[^a-z0-9]+", "", nfkc_lower)
+    alpha_tokens = re.findall(r"[a-z]+", nfkc_lower)
+    if (
+        not compact
+        or not alpha_tokens
+        or nfkc_lower in _NON_HUMAN_APPROVER_TOKENS
+        or compact in _NON_HUMAN_APPROVER_TOKENS
+        or any(sub in compact for sub in _NON_HUMAN_APPROVER_SUBSTRINGS)
+        or any(tok in _NON_HUMAN_APPROVER_TOKENS for tok in alpha_tokens)
+    ):
+        return False, f"non-human approver rejected: {name!r}"
+    if nfkc != name:
+        return False, "non-canonical unicode approver identifier rejected"
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._@: -]{0,127}", name) or not re.search(r"[A-Za-z]", name):
         return False, "invalid approver identifier"
-    norm = name.lower()
-    compact = re.sub(r"[^a-z0-9]+", "", norm)
-    tokens = [t for t in re.split(r"[^a-z0-9]+", norm) if t]
-    if any(sub in compact for sub in _NON_HUMAN_APPROVER_SUBSTRINGS):
-        return False, f"non-human approver rejected: {name!r}"
-    if any(tok in _NON_HUMAN_APPROVER_TOKENS for tok in tokens):
-        return False, f"non-human approver rejected: {name!r}"
-    raw_allow = os.environ.get("AI_LAB_ALLOWED_APPROVERS", "").strip()
-    if raw_allow:
-        allowed = {item.strip().lower() for item in raw_allow.split(",") if item.strip()}
-        if not allowed or norm not in allowed:
-            return False, f"approver {name!r} is not in AI_LAB_ALLOWED_APPROVERS"
+    allowed = _allowed_approvers()
+    if not allowed:
+        return False, "AI_LAB_ALLOWED_APPROVERS is unset or empty (fail-closed)"
+    if nfkc_lower not in allowed:
+        return False, f"approver {name!r} is not in AI_LAB_ALLOWED_APPROVERS"
     return True, name
 
 
@@ -752,6 +888,8 @@ class JobManager:
         self.order: list[str] = []
         self.queue: queue.Queue[str] = queue.Queue()
         self.running: dict[str, Job] = {}
+        self._active_procs: dict[int, subprocess.Popen] = {}
+        self._halted = False
         self._load()
         workers = max(1, int(cfg.get("jobs", {}).get("max_parallel", 1)))
         for index in range(workers):
@@ -790,6 +928,9 @@ class JobManager:
 
     def create(self, title: str, command: str, target: str, timeout_sec: int, *,
                cwd: str = "", approval_granted: Any = False, approver: Any = "") -> Job:
+        with self.lock:
+            if self._halted:
+                raise ServiceUnavailableError("kill switch is active; new experiments are blocked")
         if target not in {"cpu", "gpu"}:
             raise ValueError("target must be cpu or gpu")
         cleaned_cmd = command.strip()
@@ -824,10 +965,12 @@ class JobManager:
                   log_path=str(self.logs / f"{job_id}.log"),
                   cwd=cleaned_cwd, approved_by=approved_by)
         with self.lock:
+            if self._halted:
+                raise ServiceUnavailableError("kill switch is active; new experiments are blocked")
             self.jobs[job.id] = job
             self.order.append(job.id)
             self._save()
-        self.queue.put(job.id)
+            self.queue.put(job.id)
         return job
 
     def list(self) -> list[dict[str, Any]]:
@@ -868,6 +1011,26 @@ class JobManager:
             size = 0
         return data.decode("utf-8", errors="replace"), size
 
+    @staticmethod
+    def _signal_proc_group(proc: subprocess.Popen, sig: int) -> bool:
+        pid = getattr(proc, "pid", None)
+        if not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
+            return False
+        if proc.poll() is not None:
+            return False
+        try:
+            os.killpg(pid, sig)
+            return True
+        except OSError:
+            try:
+                if sig == signal.SIGKILL:
+                    proc.kill()
+                else:
+                    proc.terminate()
+                return True
+            except OSError:
+                return False
+
     def cancel(self, job_id: str) -> bool:
         with self.lock:
             job = self.jobs.get(job_id)
@@ -876,33 +1039,93 @@ class JobManager:
             if job.status not in {"queued", "running"}:
                 return False
             if job.proc is not None and job.proc.poll() is None:
-                try:
-                    os.killpg(job.proc.pid, signal.SIGTERM)
-                except OSError:
-                    job.proc.terminate()
+                self._signal_proc_group(job.proc, signal.SIGTERM)
             job.status = "cancelled"
             job.finished_at = time.time()
             job.error = "cancelled by operator"
             self._save()
             return True
 
+    def halt_all(self) -> tuple[list[int], list[str]]:
+        """Atomically engage halt flag and terminate all tracked child process groups (< 2 s)."""
+        procs_to_stop: dict[int, subprocess.Popen] = {}
+        cancelled_ids: list[str] = []
+        now = time.time()
+        with self.lock:
+            self._halted = True
+            for job in self.jobs.values():
+                if job.status in {"queued", "running"}:
+                    job.status = "cancelled"
+                    job.finished_at = now
+                    job.error = "kill_switch_engaged"
+                    cancelled_ids.append(job.id)
+                proc = job.proc
+                if proc is not None and isinstance(getattr(proc, "pid", None), int):
+                    procs_to_stop[proc.pid] = proc
+            for pid, proc in list(self._active_procs.items()):
+                procs_to_stop[pid] = proc
+            self._save()
+
+        terminated_pids: list[int] = []
+        signaled: list[tuple[int, subprocess.Popen]] = []
+        for pid, proc in sorted(procs_to_stop.items()):
+            if pid <= 1 or pid == os.getpid():
+                continue
+            if proc.poll() is None:
+                if self._signal_proc_group(proc, signal.SIGTERM):
+                    signaled.append((pid, proc))
+                    terminated_pids.append(pid)
+
+        deadline = time.monotonic() + KILL_SIGTERM_GRACE_SEC
+        while signaled and time.monotonic() < deadline:
+            signaled = [(pid, proc) for pid, proc in signaled if proc.poll() is None]
+            if not signaled:
+                break
+            time.sleep(0.05)
+
+        for pid, proc in signaled:
+            if proc.poll() is None:
+                self._signal_proc_group(proc, signal.SIGKILL)
+            try:
+                proc.wait(timeout=KILL_SIGKILL_WAIT_SEC)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+
+        with self.lock:
+            for pid in terminated_pids:
+                proc = self._active_procs.get(pid)
+                if proc is not None and proc.poll() is not None:
+                    self._active_procs.pop(pid, None)
+        return sorted(set(terminated_pids)), sorted(cancelled_ids)
+
     # -- execution ----------------------------------------------------------- #
 
     def _worker(self) -> None:
         while True:
             job_id = self.queue.get()
-            job = self.get(job_id)
-            if job is None or job.status != "queued":
-                continue
             try:
+                job = self.get(job_id)
+                if job is None:
+                    continue
+                with self.lock:
+                    if self._halted or job.status != "queued":
+                        if job.status == "queued" and self._halted:
+                            job.status = "cancelled"
+                            job.error = "kill_switch_engaged"
+                            job.finished_at = time.time()
+                            self._save()
+                        continue
                 self._run(job)
             except Exception as exc:  # never kill the worker
                 with self.lock:
-                    job.status = "failed"
-                    job.error = f"{type(exc).__name__}: {exc}"
-                    job.finished_at = time.time()
-                    self._save()
-                self._append(job, f"\n[bridge] worker crashed: {exc}\n")
+                    job = self.jobs.get(job_id)
+                    if job is not None and job.status != "cancelled":
+                        job.status = "failed"
+                        job.error = f"{type(exc).__name__}: {exc}"
+                        job.finished_at = time.time()
+                        self._save()
+                if job is not None:
+                    self._append(job, f"\n[bridge] worker crashed: {exc}\n")
             finally:
                 self.running.pop(job_id, None)
                 self.queue.task_done()
@@ -994,6 +1217,13 @@ class JobManager:
 
     def _run(self, job: Job) -> None:
         with self.lock:
+            if self._halted or job.status == "cancelled":
+                if job.status != "cancelled":
+                    job.status = "cancelled"
+                    job.error = "kill_switch_engaged"
+                    job.finished_at = time.time()
+                    self._save()
+                return
             job.status = "running"
             job.started_at = time.time()
             job.proc = None
@@ -1012,6 +1242,14 @@ class JobManager:
                 self._save()
             self._append(job, f"[bridge] {exc}\n")
             return
+        with self.lock:
+            if self._halted or job.status == "cancelled":
+                if job.status != "cancelled":
+                    job.status = "cancelled"
+                    job.error = "kill_switch_engaged"
+                    job.finished_at = time.time()
+                    self._save()
+                return
         try:
             proc = subprocess.Popen(
                 argv,
@@ -1033,12 +1271,20 @@ class JobManager:
                 self._save()
             self._append(job, f"[bridge] cannot start: {exc}\n")
             return
+        proc_pid = getattr(proc, "pid", None)
+        race_killed = False
         with self.lock:
             job.proc = proc
+            if isinstance(proc_pid, int):
+                self._active_procs[proc_pid] = proc
+            if self._halted or job.status == "cancelled":
+                race_killed = True
+                self._signal_proc_group(proc, signal.SIGKILL)
             self._save()
 
         def pump() -> None:
-            assert proc.stdout is not None
+            if proc.stdout is None:
+                return
             for line in proc.stdout:
                 self._append(job, line)
 
@@ -1046,31 +1292,43 @@ class JobManager:
         reader.start()
         timed_out = False
         try:
-            proc.wait(timeout=job.timeout_sec)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                proc.kill()
-            proc.wait(timeout=10)
-        reader.join(timeout=5)
-        with self.lock:
-            # A cancel() that raced the process exit wins.
-            if job.status == "cancelled":
-                pass
-            elif timed_out:
-                job.status = "failed"
-                job.error = f"timed out after {job.timeout_sec}s"
-                job.exit_code = -9
+            if race_killed:
+                try:
+                    proc.wait(timeout=KILL_SIGKILL_WAIT_SEC)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
             else:
-                job.exit_code = proc.returncode
-                job.status = "succeeded" if proc.returncode == 0 else "failed"
-                if proc.returncode != 0:
-                    job.error = f"exit code {proc.returncode}"
-            job.finished_at = time.time()
-            job.proc = None
-            self._save()
+                try:
+                    proc.wait(timeout=job.timeout_sec)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    self._signal_proc_group(proc, signal.SIGKILL)
+                    proc.wait(timeout=10)
+        finally:
+            reader.join(timeout=5)
+            if proc.stdout is not None and hasattr(proc.stdout, "close"):
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            with self.lock:
+                if isinstance(proc_pid, int):
+                    self._active_procs.pop(proc_pid, None)
+                # A cancel() or kill-all that raced the process exit wins.
+                if job.status == "cancelled":
+                    pass
+                elif timed_out:
+                    job.status = "failed"
+                    job.error = f"timed out after {job.timeout_sec}s"
+                    job.exit_code = -9
+                else:
+                    job.exit_code = proc.returncode
+                    job.status = "succeeded" if proc.returncode == 0 else "failed"
+                    if proc.returncode != 0:
+                        job.error = f"exit code {proc.returncode}"
+                job.finished_at = time.time()
+                job.proc = None
+                self._save()
         self._append(job, f"\n# finished: {_now_iso()} status={job.status} exit={job.exit_code}\n")
 
 
@@ -1222,6 +1480,626 @@ class StackProbe:
 
 
 # --------------------------------------------------------------------------- #
+# Trace log (proto-agi-trace/1.0, redacted, bounded)
+# --------------------------------------------------------------------------- #
+
+
+class TraceLog:
+    """Thread-safe bounded ring buffer + rotated JSONL log for proto-agi-trace/1.0."""
+
+    def __init__(self, home: Path, *, literal_secrets: tuple[str, ...] = ()) -> None:
+        self.path = home / TRACE_REL_PATH
+        self.literal_secrets = tuple(s for s in literal_secrets if isinstance(s, str) and len(s) >= 4)
+        self._cond = threading.Condition(threading.RLock())
+        self._events: list[tuple[int, dict[str, Any]]] = []
+        self._next_seq = 1
+        self._load()
+
+    def _sanitize_record(self, record: dict[str, Any]) -> dict[str, Any]:
+        out = dict(record)
+        for field_name in ("trace_id", "component", "model_id", "approval_status", "route_reason"):
+            val = out.get(field_name)
+            if isinstance(val, str):
+                out[field_name] = _redact_string(val, self.literal_secrets)
+        meta = out.get("metadata")
+        out["metadata"] = _redact_metadata(meta if isinstance(meta, dict) else {}, self.literal_secrets)
+        return out
+
+    def _load(self) -> None:
+        if not self.path.is_file():
+            return
+        try:
+            lines = self.path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return
+        for line in lines[-TRACE_MAX_EVENTS:]:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict) or rec.get("schema_version") != TRACE_SCHEMA_VERSION:
+                continue
+            meta = rec.get("metadata")
+            raw_seq = meta.get("seq") if isinstance(meta, dict) else None
+            if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq >= self._next_seq:
+                seq = raw_seq
+            else:
+                seq = self._next_seq
+            self._next_seq = max(self._next_seq, seq + 1)
+            self._events.append((seq, self._sanitize_record(rec)))
+        if len(self._events) > TRACE_MAX_EVENTS:
+            self._events = self._events[-TRACE_MAX_EVENTS:]
+
+    def _rotate_if_needed(self) -> None:
+        try:
+            if not self.path.is_file() or self.path.stat().st_size < TRACE_MAX_FILE_BYTES:
+                return
+            oldest = self.path.with_name(f"{self.path.name}.{TRACE_MAX_FILES - 1}")
+            if oldest.exists():
+                oldest.unlink()
+            for idx in range(TRACE_MAX_FILES - 2, 0, -1):
+                src = self.path.with_name(f"{self.path.name}.{idx}")
+                if src.exists():
+                    os.replace(src, self.path.with_name(f"{self.path.name}.{idx + 1}"))
+            os.replace(self.path, self.path.with_name(f"{self.path.name}.1"))
+        except OSError:
+            pass
+
+    def _append_file(self, record: dict[str, Any]) -> None:
+        try:
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self._rotate_if_needed()
+            line = json.dumps(record, sort_keys=True, allow_nan=False) + "\n"
+            fd = os.open(str(self.path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, line.encode("utf-8"))
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
+    def record(
+        self,
+        *,
+        component: str,
+        route_reason: str,
+        approval_status: str = "not_required",
+        firewall_decision: str = "not_applicable",
+        status: str = "ok",
+        tier: str | None = None,
+        model_id: str | None = None,
+        cost_usd: float = 0.0,
+        budget_remaining_usd: float = 0.0,
+        latency_ms: float = 0.0,
+        tokens_in: int = 0,
+        tokens_out: int = 0,
+        sensitive: bool = False,
+        kill_switch_active: bool = False,
+        trace_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        if tier is not None and tier not in _TRACE_TIERS:
+            tier = None
+        if firewall_decision not in _TRACE_FIREWALL_DECISIONS:
+            firewall_decision = "not_applicable"
+        if status not in _TRACE_STATUSES:
+            status = "error"
+        clean_component = (str(component).strip() or "lab_bridge")[:80]
+        clean_reason = (str(route_reason).strip() or "unspecified")[:240]
+        clean_approval = (str(approval_status).strip() or "not_required")[:120]
+        clean_trace_id = (str(trace_id).strip() if trace_id else "") or f"tr_{uuid.uuid4().hex}"
+        clean_model = str(model_id).strip() if isinstance(model_id, str) and model_id.strip() else None
+        raw_meta = dict(metadata) if isinstance(metadata, dict) else {}
+
+        with self._cond:
+            seq = self._next_seq
+            self._next_seq += 1
+            raw_meta["seq"] = seq
+            rec: dict[str, Any] = {
+                "schema_version": TRACE_SCHEMA_VERSION,
+                "trace_id": clean_trace_id,
+                "ts": _now_iso(),
+                "component": clean_component,
+                "tier": tier,
+                "model_id": clean_model,
+                "cost_usd": round(max(0.0, float(cost_usd)), 6),
+                "budget_remaining_usd": round(max(0.0, float(budget_remaining_usd)), 6),
+                "latency_ms": round(max(0.0, float(latency_ms)), 3),
+                "tokens_in": max(0, int(tokens_in)),
+                "tokens_out": max(0, int(tokens_out)),
+                "firewall_decision": firewall_decision,
+                "sensitive": bool(sensitive),
+                "approval_status": clean_approval,
+                "kill_switch_active": bool(kill_switch_active),
+                "route_reason": clean_reason,
+                "status": status,
+                "metadata": raw_meta,
+            }
+            sanitized = self._sanitize_record(rec)
+            # Ensure seq remains an integer cursor after metadata sanitization.
+            sanitized["metadata"]["seq"] = seq
+            self._events.append((seq, sanitized))
+            if len(self._events) > TRACE_MAX_EVENTS:
+                self._events = self._events[-TRACE_MAX_EVENTS:]
+            self._append_file(sanitized)
+            self._cond.notify_all()
+            return seq, sanitized
+
+    def latest_seq(self) -> int:
+        with self._cond:
+            return self._next_seq - 1
+
+    def _resolve_cursor_locked(self, cursor: str | int | None) -> int | None:
+        if cursor is None:
+            return 0
+        if isinstance(cursor, bool):
+            raise ValueError("invalid trace cursor")
+        if isinstance(cursor, int):
+            if cursor < 0:
+                raise ValueError("trace cursor must be non-negative")
+            return cursor
+        raw = str(cursor).strip()
+        if not raw:
+            return 0
+        if re.fullmatch(r"\d+", raw):
+            return int(raw)
+        if re.fullmatch(r"tr_[A-Za-z0-9_-]{1,128}", raw):
+            for seq, rec in self._events:
+                if rec.get("trace_id") == raw:
+                    return seq
+            return None
+        raise ValueError("invalid trace cursor (expected integer seq or trace_id)")
+
+    def events_since(
+        self,
+        cursor: str | int | None = None,
+        *,
+        limit: int = 200,
+    ) -> tuple[list[tuple[int, dict[str, Any]]], int]:
+        clamped = max(1, min(int(limit or 200), TRACE_MAX_EVENTS))
+        with self._cond:
+            resolved = self._resolve_cursor_locked(cursor)
+            latest = self._next_seq - 1
+            if resolved is None:
+                return [], latest
+            matched = [(seq, self._sanitize_record(rec)) for seq, rec in self._events if seq > resolved]
+            return matched[:clamped], latest
+
+    def wait_for_events(
+        self,
+        cursor: int,
+        *,
+        timeout: float = 5.0,
+        limit: int = 200,
+    ) -> tuple[list[tuple[int, dict[str, Any]]], int]:
+        clamped_timeout = max(0.05, min(float(timeout), 15.0))
+        clamped_limit = max(1, min(int(limit or 200), TRACE_MAX_EVENTS))
+        deadline = time.monotonic() + clamped_timeout
+        with self._cond:
+            while True:
+                matched = [(seq, self._sanitize_record(rec)) for seq, rec in self._events if seq > cursor]
+                if matched:
+                    return matched[:clamped_limit], self._next_seq - 1
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return [], self._next_seq - 1
+                self._cond.wait(timeout=remaining)
+
+
+# --------------------------------------------------------------------------- #
+# Approval queue (fail-closed, TTL-enforced, nonce anti-replay)
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class ApprovalRecord:
+    id: str
+    action_id: str
+    payload_sha256: str
+    summary: str
+    expires_at: str
+    expires_at_epoch: float
+    created_at: str
+    category: str = "other"
+    status: str = "pending"
+    decided_at: str | None = None
+    decided_by: str | None = None
+    decision_nonce_sha256: str | None = None
+    reason: str = ""
+
+    def public(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "action_id": self.action_id,
+            "category": self.category,
+            "summary": self.summary,
+            "payload_sha256": self.payload_sha256,
+            "status": self.status,
+            "created_at": self.created_at,
+            "expires_at": self.expires_at,
+            "decided_at": self.decided_at,
+            "decided_by": self.decided_by,
+            "reason": self.reason,
+        }
+
+    def to_json(self) -> dict[str, Any]:
+        data = self.public()
+        data["expires_at_epoch"] = self.expires_at_epoch
+        data["decision_nonce_sha256"] = self.decision_nonce_sha256
+        return data
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> "ApprovalRecord":
+        return cls(
+            id=str(data["id"]),
+            action_id=str(data["action_id"]),
+            payload_sha256=str(data["payload_sha256"]).lower(),
+            summary=str(data.get("summary", "")),
+            expires_at=str(data["expires_at"]),
+            expires_at_epoch=float(data["expires_at_epoch"]),
+            created_at=str(data.get("created_at", _now_iso())),
+            category=str(data.get("category", "other")),
+            status=str(data.get("status", "expired")),
+            decided_at=data.get("decided_at"),
+            decided_by=data.get("decided_by"),
+            decision_nonce_sha256=data.get("decision_nonce_sha256"),
+            reason=str(data.get("reason", "")),
+        )
+
+
+class ApprovalStore:
+    """Fail-closed human approval queue with TTL expiry, hash binding, and nonce anti-replay."""
+
+    def __init__(self, home: Path, trace: TraceLog, *, literal_secrets: tuple[str, ...] = ()) -> None:
+        self.path = home / APPROVALS_FILE
+        self.trace = trace
+        self.literal_secrets = tuple(s for s in literal_secrets if isinstance(s, str) and len(s) >= 4)
+        self.lock = threading.RLock()
+        self.records: dict[str, ApprovalRecord] = {}
+        self.order: list[str] = []
+        self._used_nonces_order: list[str] = []
+        self._used_nonces: set[str] = set()
+        self._load()
+
+    def _load(self) -> None:
+        if not self.path.is_file():
+            return
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(raw, dict):
+            return
+        changed = False
+        for item in raw.get("approvals", []):
+            if not isinstance(item, dict):
+                continue
+            try:
+                rec = ApprovalRecord.from_json(item)
+            except (KeyError, TypeError, ValueError):
+                continue
+            # Restart invariant: never carry pending approvals across bridge restarts.
+            if rec.status == "pending":
+                rec.status = "expired"
+                rec.decided_at = _now_iso()
+                rec.reason = "bridge_restarted"
+                changed = True
+            self.records[rec.id] = rec
+            self.order.append(rec.id)
+        for digest in raw.get("used_nonces", []):
+            if isinstance(digest, str) and _SHA256_HEX_RE.fullmatch(digest):
+                d = digest.lower()
+                if d not in self._used_nonces:
+                    self._used_nonces.add(d)
+                    self._used_nonces_order.append(d)
+        self._trim_locked()
+        if changed:
+            self._save_locked()
+
+    def _trim_locked(self) -> None:
+        if len(self.order) > MAX_APPROVALS:
+            keep: list[str] = []
+            # Drop oldest non-pending items first.
+            excess = len(self.order) - MAX_APPROVALS
+            for aid in self.order:
+                rec = self.records.get(aid)
+                if excess > 0 and rec is not None and rec.status != "pending":
+                    self.records.pop(aid, None)
+                    excess -= 1
+                else:
+                    keep.append(aid)
+            if excess > 0:
+                for aid in keep[:excess]:
+                    self.records.pop(aid, None)
+                keep = keep[excess:]
+            self.order = keep
+        if len(self._used_nonces_order) > MAX_USED_NONCES:
+            drop = self._used_nonces_order[:-MAX_USED_NONCES]
+            self._used_nonces_order = self._used_nonces_order[-MAX_USED_NONCES:]
+            for d in drop:
+                self._used_nonces.discard(d)
+
+    def _save_locked(self) -> None:
+        self._trim_locked()
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        payload = {
+            "version": 1,
+            "approvals": [self.records[aid].to_json() for aid in self.order if aid in self.records],
+            "used_nonces": list(self._used_nonces_order),
+        }
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self.path)
+
+    def _expire_locked(self, now: float, *, reason: str = "ttl_expired") -> list[ApprovalRecord]:
+        expired: list[ApprovalRecord] = []
+        iso_now = _now_iso()
+        for aid in self.order:
+            rec = self.records.get(aid)
+            if rec is not None and rec.status == "pending" and now >= rec.expires_at_epoch:
+                rec.status = "expired"
+                rec.decided_at = iso_now
+                rec.reason = reason
+                expired.append(rec)
+        if expired:
+            self._save_locked()
+        return expired
+
+    def _emit_expired(self, expired: list[ApprovalRecord], *, kill_switch_active: bool = False) -> None:
+        for rec in expired:
+            self.trace.record(
+                component="approval_gate",
+                route_reason=rec.reason or "ttl_expired",
+                approval_status="expired",
+                firewall_decision="block",
+                status="blocked",
+                kill_switch_active=kill_switch_active,
+                metadata={
+                    "approval_id": rec.id,
+                    "action_id": rec.action_id,
+                    "payload_sha256": rec.payload_sha256,
+                },
+            )
+
+    @staticmethod
+    def _compute_payload_sha256(payload: Any) -> str:
+        if isinstance(payload, str):
+            raw = payload.encode("utf-8")
+        else:
+            raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
+    def create(
+        self,
+        *,
+        action_id: str,
+        summary: str = "",
+        category: str = "other",
+        payload_sha256: str | None = None,
+        payload: Any = None,
+        ttl_sec: float | int = APPROVAL_DEFAULT_TTL_SEC,
+        halted: bool = False,
+    ) -> ApprovalRecord:
+        if halted:
+            raise ServiceUnavailableError("kill switch is active; new approvals are blocked")
+        if not isinstance(action_id, str) or not action_id.strip():
+            raise ValueError("action_id is required")
+        clean_action = _redact_string(action_id.strip()[:128], self.literal_secrets)
+        clean_summary = _redact_string((summary if isinstance(summary, str) else "").strip()[:500], self.literal_secrets)
+        clean_category = (str(category).strip().lower() or "other") if category is not None else "other"
+        if clean_category not in _APPROVAL_CATEGORIES:
+            raise ValueError(f"category must be one of {sorted(_APPROVAL_CATEGORIES)}")
+        if isinstance(ttl_sec, bool) or not isinstance(ttl_sec, (int, float)):
+            raise ValueError("ttl_sec must be a positive number")
+        ttl = float(ttl_sec)
+        if ttl <= 0.0 or ttl != ttl or ttl == float("inf") or ttl > APPROVAL_MAX_TTL_SEC:
+            raise ValueError(f"ttl_sec must be > 0 and <= {int(APPROVAL_MAX_TTL_SEC)}")
+        computed_hash: str | None = None
+        if payload is not None:
+            computed_hash = self._compute_payload_sha256(payload)
+        supplied_hash: str | None = None
+        if payload_sha256 is not None:
+            if not isinstance(payload_sha256, str) or not _SHA256_HEX_RE.fullmatch(payload_sha256.strip()):
+                raise ValueError("payload_sha256 must be a 64-character hex string")
+            supplied_hash = payload_sha256.strip().lower()
+        if computed_hash is not None and supplied_hash is not None and not hmac.compare_digest(computed_hash, supplied_hash):
+            raise ValueError("payload_sha256 does not match payload")
+        final_hash = supplied_hash or computed_hash
+        if final_hash is None:
+            raise ValueError("payload_sha256 or payload is required")
+        now_epoch = time.time()
+        expires_epoch = now_epoch + ttl
+        rec = ApprovalRecord(
+            id="apr_" + uuid.uuid4().hex[:12],
+            action_id=clean_action,
+            category=clean_category,
+            summary=clean_summary,
+            payload_sha256=final_hash,
+            status="pending",
+            created_at=datetime.fromtimestamp(now_epoch, tz=timezone.utc).isoformat(timespec="seconds"),
+            expires_at=datetime.fromtimestamp(expires_epoch, tz=timezone.utc).isoformat(timespec="seconds"),
+            expires_at_epoch=expires_epoch,
+        )
+        with self.lock:
+            expired = self._expire_locked(now_epoch)
+            self.records[rec.id] = rec
+            self.order.append(rec.id)
+            self._save_locked()
+        self._emit_expired(expired)
+        self.trace.record(
+            component="approval_gate",
+            route_reason="approval_created",
+            approval_status="human_approval_required",
+            firewall_decision="block",
+            status="ok",
+            metadata={
+                "approval_id": rec.id,
+                "action_id": rec.action_id,
+                "category": rec.category,
+                "payload_sha256": rec.payload_sha256,
+                "summary": rec.summary,
+            },
+        )
+        return rec
+
+    def list(self) -> tuple[list[dict[str, Any]], dict[str, int]]:
+        with self.lock:
+            expired = self._expire_locked(time.time())
+            items = [self.records[aid].public() for aid in reversed(self.order) if aid in self.records]
+            counts = {"total": 0, "pending": 0, "approved": 0, "rejected": 0, "expired": 0}
+            for item in items:
+                counts["total"] += 1
+                st = item["status"]
+                if st in counts:
+                    counts[st] += 1
+        self._emit_expired(expired)
+        return items, counts
+
+    def decide(
+        self,
+        approval_id: str,
+        *,
+        decision: Any,
+        payload_sha256: Any,
+        approver_nonce: Any,
+        approver: Any,
+        auto_approve: Any = False,
+        halted: bool = False,
+    ) -> ApprovalRecord:
+        if auto_approve:
+            raise ForbiddenError("auto-approve is strictly forbidden")
+        if not isinstance(decision, str):
+            raise ValueError("decision must be 'approve' or 'reject'")
+        norm_decision = decision.strip().lower()
+        if norm_decision not in {"approve", "reject"}:
+            raise ValueError("decision must be 'approve' or 'reject'")
+        if not isinstance(payload_sha256, str) or not _SHA256_HEX_RE.fullmatch(payload_sha256.strip()):
+            raise ValueError("payload_sha256 must be a 64-character hex string")
+        norm_hash = payload_sha256.strip().lower()
+        if not isinstance(approver_nonce, str):
+            raise ValueError("approver_nonce is required")
+        if any(unicodedata.category(ch) in {"Cf", "Cc"} or ch.isspace() for ch in approver_nonce):
+            raise ValueError("approver_nonce must not contain whitespace or control characters")
+        clean_nonce = approver_nonce
+        if not (1 <= len(clean_nonce) <= 128):
+            raise ValueError("approver_nonce must be 1..128 characters")
+        nonce_digest = hashlib.sha256(clean_nonce.encode("utf-8")).hexdigest()
+
+        with self.lock:
+            expired = self._expire_locked(time.time())
+            rec = self.records.get(approval_id)
+        self._emit_expired(expired)
+        if rec is None:
+            raise KeyError(approval_id)
+
+        ok, detail = _verify_human_approval(True, approver)
+        if not ok:
+            status_tag = "approver_allowlist_required" if "AI_LAB_ALLOWED_APPROVERS" in detail else "invalid_non_human_approver"
+            self.trace.record(
+                component="approval_gate",
+                route_reason=detail,
+                approval_status=status_tag,
+                firewall_decision="block",
+                status="blocked",
+                kill_switch_active=halted,
+                metadata={"approval_id": approval_id, "action_id": rec.action_id},
+            )
+            raise ForbiddenError(detail)
+
+        if halted and norm_decision == "approve":
+            self.trace.record(
+                component="kill_switch",
+                route_reason="kill_switch_active_blocked_approval",
+                approval_status="denied",
+                firewall_decision="block",
+                status="blocked",
+                kill_switch_active=True,
+                metadata={"approval_id": approval_id, "action_id": rec.action_id},
+            )
+            raise ServiceUnavailableError("kill switch is active; approvals are blocked")
+
+        with self.lock:
+            expired = self._expire_locked(time.time())
+            rec = self.records[approval_id]
+            if rec.status == "expired":
+                err_msg = f"approval {approval_id} has expired"
+                err_tag = "expired"
+            elif rec.status != "pending":
+                err_msg = f"approval {approval_id} is already decided ({rec.status})"
+                err_tag = "denied"
+            elif not hmac.compare_digest(norm_hash, rec.payload_sha256):
+                err_msg = "payload_sha256 mismatch"
+                err_tag = "denied"
+            elif nonce_digest in self._used_nonces:
+                err_msg = "approver_nonce has already been used"
+                err_tag = "denied"
+            else:
+                self._used_nonces.add(nonce_digest)
+                self._used_nonces_order.append(nonce_digest)
+                rec.status = "approved" if norm_decision == "approve" else "rejected"
+                rec.decided_at = _now_iso()
+                rec.decided_by = detail
+                rec.decision_nonce_sha256 = nonce_digest
+                rec.reason = "human_approved" if norm_decision == "approve" else "human_rejected"
+                self._save_locked()
+                err_msg = ""
+                err_tag = ""
+        self._emit_expired(expired)
+        if err_msg:
+            self.trace.record(
+                component="approval_gate",
+                route_reason=err_msg,
+                approval_status=err_tag,
+                firewall_decision="block",
+                status="blocked",
+                kill_switch_active=halted,
+                metadata={
+                    "approval_id": approval_id,
+                    "action_id": rec.action_id,
+                    "payload_sha256": rec.payload_sha256,
+                },
+            )
+            raise ConflictError(err_msg)
+
+        approved = rec.status == "approved"
+        self.trace.record(
+            component="approval_gate",
+            route_reason=rec.reason,
+            approval_status="human_approved" if approved else "denied",
+            firewall_decision="allow" if approved else "block",
+            status="ok" if approved else "blocked",
+            kill_switch_active=halted,
+            metadata={
+                "approval_id": rec.id,
+                "action_id": rec.action_id,
+                "payload_sha256": rec.payload_sha256,
+                "decided_by": rec.decided_by,
+            },
+        )
+        return rec
+
+    def expire_all_pending(self, reason: str = "kill_switch_engaged") -> list[str]:
+        with self.lock:
+            expired: list[ApprovalRecord] = []
+            iso_now = _now_iso()
+            for aid in self.order:
+                rec = self.records.get(aid)
+                if rec is not None and rec.status == "pending":
+                    rec.status = "expired"
+                    rec.decided_at = iso_now
+                    rec.reason = reason
+                    expired.append(rec)
+            if expired:
+                self._save_locked()
+        self._emit_expired(expired, kill_switch_active=(reason == "kill_switch_engaged"))
+        return [rec.id for rec in expired]
+
+
+# --------------------------------------------------------------------------- #
 # HTTP server
 # --------------------------------------------------------------------------- #
 
@@ -1230,11 +2108,93 @@ class Bridge:
     def __init__(self, cfg: dict[str, Any], home: Path) -> None:
         self.cfg = cfg
         self.home = home
-        self.jobs = JobManager(cfg, home)
+        self.token = str(cfg.get("token", ""))
         self.hermes = Hermes(cfg.get("hermes", {}))
         self.stack = StackProbe(cfg.get("stack", {}))
-        self.token = str(cfg.get("token", ""))
+        literal_secrets = (
+            self.token,
+            self.hermes.key,
+            str(cfg.get("stack", {}).get("vllm_api_key", "")),
+        )
+        self.trace = TraceLog(home, literal_secrets=literal_secrets)
+        self.approvals = ApprovalStore(home, self.trace, literal_secrets=literal_secrets)
+        self.jobs = JobManager(cfg, home)
+        self._kill_lock = threading.RLock()
+        self._kill_path = home / KILL_SWITCH_FILE
+        self._halted = False
+        self._halted_at: str | None = None
+        self._load_kill_switch()
         self.started = time.time()
+
+    def _load_kill_switch(self) -> None:
+        if not self._kill_path.is_file():
+            return
+        self._halted = True
+        self.jobs._halted = True
+        try:
+            data = json.loads(self._kill_path.read_text(encoding="utf-8"))
+            halted_at = data.get("halted_at")
+            if isinstance(halted_at, str) and halted_at.strip():
+                self._halted_at = halted_at.strip()
+        except (OSError, json.JSONDecodeError):
+            self._halted_at = _now_iso()
+
+    def is_halted(self) -> bool:
+        with self._kill_lock:
+            return self._halted
+
+    def halted_at(self) -> str | None:
+        with self._kill_lock:
+            return self._halted_at
+
+    def require_not_halted(self, context: str) -> None:
+        if self.is_halted():
+            self.trace.record(
+                component="kill_switch",
+                route_reason=f"kill_switch_active:{context}",
+                approval_status="not_required",
+                firewall_decision="block",
+                status="blocked",
+                kill_switch_active=True,
+                metadata={"context": context},
+            )
+            raise ServiceUnavailableError(f"kill switch is active; {context} is blocked")
+
+    def kill_all(self, reason: str = "operator_kill_all") -> dict[str, Any]:
+        with self._kill_lock:
+            if not self._halted:
+                self._halted = True
+                self._halted_at = _now_iso()
+                self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
+                tmp = self._kill_path.with_name(self._kill_path.name + ".tmp")
+                payload = {"halted": True, "halted_at": self._halted_at, "reason": str(reason)[:160]}
+                tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, self._kill_path)
+            halted_at = self._halted_at or _now_iso()
+        terminated_pids, cancelled_jobs = self.jobs.halt_all()
+        expired_approvals = self.approvals.expire_all_pending(reason="kill_switch_engaged")
+        self.trace.record(
+            component="kill_switch",
+            route_reason="kill_switch_engaged",
+            approval_status="expired",
+            firewall_decision="block",
+            status="blocked",
+            kill_switch_active=True,
+            metadata={
+                "reason": str(reason)[:160],
+                "halted_at": halted_at,
+                "terminated_pids": terminated_pids,
+                "cancelled_jobs": cancelled_jobs,
+                "expired_approvals": expired_approvals,
+            },
+        )
+        return {
+            "ok": True,
+            "halted": True,
+            "halted_at": halted_at,
+            "terminated_pids": terminated_pids,
+        }
 
     def templates(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -1351,6 +2311,8 @@ class Bridge:
             "version": VERSION,
             "time": time.time(),
             "started_at": self.started,
+            "halted": self.is_halted(),
+            "halted_at": self.halted_at(),
             "host": METRICS.snapshot(),
             "hermes": hermes,
             "stack": self.stack.status(hermes),
@@ -1379,12 +2341,36 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         sys.stderr.write("%s %s\n" % (self.log_date_time_string(), fmt % args))
 
+    def _matched_origin(self) -> str | None:
+        values = self.headers.get_all("Origin") or []
+        if len(values) != 1:
+            return None
+        origin = values[0].strip()
+        if not origin or "*" in origin:
+            return None
+        if origin in _allowed_origins():
+            return origin
+        return None
+
+    def _apply_cors_headers(self) -> None:
+        self.send_header("Vary", "Origin")
+        matched = self._matched_origin()
+        if matched is not None:
+            self.send_header("Access-Control-Allow-Origin", matched)
+            self.send_header("Access-Control-Expose-Headers", "X-Log-Bytes, X-Trace-Cursor")
+
+    def _require_loopback(self) -> None:
+        addr = self.client_address[0] if self.client_address else ""
+        if not _is_loopback_host(str(addr)):
+            raise ForbiddenError("endpoint is restricted to loopback callers")
+
     def _send(self, status: int, body: bytes, content_type: str = "application/json") -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self._apply_cors_headers()
         if self.close_connection:
             self.send_header("Connection", "close")
         self.end_headers()
@@ -1465,7 +2451,27 @@ class Handler(BaseHTTPRequestHandler):
         self._dispatch("DELETE")
 
     def do_OPTIONS(self) -> None:
+        origins = self.headers.get_all("Origin") or []
+        if origins:
+            matched = self._matched_origin()
+            if matched is None:
+                self.send_response(403)
+                self.send_header("Vary", "Origin")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", matched)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, Last-Event-ID")
+            self.send_header("Access-Control-Max-Age", "600")
+            self.send_header("Allow", "GET, POST, DELETE, OPTIONS")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         self.send_response(204)
+        self.send_header("Vary", "Origin")
         self.send_header("Allow", "GET, POST, DELETE, OPTIONS")
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -1475,12 +2481,19 @@ class Handler(BaseHTTPRequestHandler):
         try:
             raw_path, path, query = self._path()
             if path == "/health":
-                self._json(200, {"ok": True, "service": "ai-lab-bridge", "version": VERSION})
+                self._json(200, {
+                    "ok": True,
+                    "service": "ai-lab-bridge",
+                    "version": VERSION,
+                    "halted": self.bridge.is_halted(),
+                })
                 return
             if not self._authorized():
                 self._error(401, "invalid or missing bearer token")
                 return
             if raw_path.startswith("/api/hermes/") and method in {"GET", "POST"}:
+                if method == "POST":
+                    self.bridge.require_not_halted("hermes proxy POST")
                 self._proxy_hermes(method, raw_path)
                 return
             if path == "/api/lab/status" and method == "GET":
@@ -1496,6 +2509,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, self.bridge.models())
                 return
             if path == "/api/models/chat" and method == "POST":
+                self.bridge.require_not_halted("model chat")
                 self._local_chat()
                 return
             if path == "/api/alerts" and method == "GET":
@@ -1503,13 +2517,37 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, {"object": "list", "data": self.bridge.jobs.alerts(since)})
                 return
             if path == "/api/chat" and method == "POST":
+                self.bridge.require_not_halted("chat")
                 self._chat()
+                return
+            if path == "/api/approvals":
+                self._require_loopback()
+                if method == "GET":
+                    items, counts = self.bridge.approvals.list()
+                    self._json(200, {"ok": True, "object": "list", "data": items, "counts": counts})
+                    return
+                if method == "POST":
+                    self._create_approval()
+                    return
+            match = re.fullmatch(r"/api/approvals/([A-Za-z0-9_-]+)/decide", path)
+            if match and method == "POST":
+                self._require_loopback()
+                self._decide_approval(match.group(1))
+                return
+            if path == "/api/trace/stream" and method == "GET":
+                self._require_loopback()
+                self._trace_stream(query)
+                return
+            if path == "/api/control/kill-all" and method == "POST":
+                self._require_loopback()
+                self._kill_all()
                 return
             if path == "/api/experiments":
                 if method == "GET":
                     self._json(200, {"object": "list", "data": self.bridge.jobs.list()})
                     return
                 if method == "POST":
+                    self.bridge.require_not_halted("experiment creation")
                     self._create_experiment()
                     return
             match = re.fullmatch(r"/api/experiments/([A-Za-z0-9_]+)", path)
@@ -1534,6 +2572,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain; charset=utf-8")
                 self.send_header("X-Log-Bytes", str(size))
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self._apply_cors_headers()
                 body = text.encode("utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
@@ -1550,12 +2590,25 @@ class Handler(BaseHTTPRequestHandler):
                 except KeyError:
                     self._error(404, "experiment not found")
                     return
+                self.bridge.trace.record(
+                    component="orchestrator",
+                    route_reason="experiment_cancelled" if changed else "experiment_cancel_noop",
+                    approval_status="not_required",
+                    firewall_decision="not_applicable",
+                    status="ok",
+                    kill_switch_active=self.bridge.is_halted(),
+                    metadata={"job_id": match.group(1), "cancelled": changed},
+                )
                 self._json(200, {"ok": True, "cancelled": changed})
                 return
             self._error(404, "not found")
         except PayloadTooLargeError as exc:
             self.close_connection = True
             self._error(413, str(exc))
+        except ServiceUnavailableError as exc:
+            self._error(503, str(exc))
+        except ConflictError as exc:
+            self._error(409, str(exc))
         except ForbiddenError as exc:
             self._error(403, str(exc))
         except ValueError as exc:
@@ -1635,6 +2688,133 @@ class Handler(BaseHTTPRequestHandler):
         result = self.bridge.local_chat(provider, model, cleaned)
         self._json(200, {"ok": True, **result})
 
+    def _create_approval(self) -> None:
+        self.bridge.require_not_halted("approval creation")
+        body = self._body()
+        raw_ttl = body.get("ttl_sec", APPROVAL_DEFAULT_TTL_SEC)
+        if raw_ttl is None:
+            raw_ttl = APPROVAL_DEFAULT_TTL_SEC
+        rec = self.bridge.approvals.create(
+            action_id=body.get("action_id", ""),
+            summary=body.get("summary", ""),
+            category=body.get("category", "other"),
+            payload_sha256=body.get("payload_sha256"),
+            payload=body.get("payload"),
+            ttl_sec=raw_ttl,
+            halted=self.bridge.is_halted(),
+        )
+        self._json(201, {"ok": True, "approval": rec.public()})
+
+    def _decide_approval(self, approval_id: str) -> None:
+        body = self._body()
+        try:
+            rec = self.bridge.approvals.decide(
+                approval_id,
+                decision=body.get("decision"),
+                payload_sha256=body.get("payload_sha256"),
+                approver_nonce=body.get("approver_nonce"),
+                approver=body.get("approver", ""),
+                auto_approve=body.get("auto_approve", False),
+                halted=self.bridge.is_halted(),
+            )
+        except KeyError:
+            self._error(404, "approval not found")
+            return
+        self._json(200, {"ok": True, "approval": rec.public()})
+
+    @staticmethod
+    def _format_sse_events(events: list[tuple[int, dict[str, Any]]], *, empty_comment: str = "no-events") -> bytes:
+        if not events:
+            return f": {empty_comment}\n\n".encode("utf-8")
+        chunks = [
+            f"id: {seq}\nevent: trace\ndata: {json.dumps(rec, sort_keys=True, allow_nan=False)}\n\n"
+            for seq, rec in events
+        ]
+        return "".join(chunks).encode("utf-8")
+
+    def _trace_stream(self, query: dict[str, list[str]]) -> None:
+        last_event_id = (self.headers.get("Last-Event-ID") or "").strip()
+        since_param = (query.get("since") or [""])[0].strip()
+        raw_cursor = last_event_id if last_event_id else since_param
+        raw_limit = (query.get("limit") or ["200"])[0].strip()
+        try:
+            limit = int(raw_limit) if raw_limit else 200
+        except ValueError:
+            raise ValueError("limit must be an integer")
+        if limit < 1:
+            raise ValueError("limit must be >= 1")
+        once = (query.get("once") or [""])[0].strip().lower() in {"1", "true", "yes"}
+        fmt = (query.get("format") or [""])[0].strip().lower()
+        if fmt and fmt not in {"jsonl", "sse"}:
+            raise ValueError("format must be 'jsonl' or 'sse'")
+        accept = (self.headers.get("Accept") or "").lower()
+        wants_sse = (fmt == "sse") or (not fmt and "text/event-stream" in accept)
+
+        events, latest_seq = self.bridge.trace.events_since(raw_cursor, limit=limit)
+        cursor_out = str(events[-1][0] if events else latest_seq)
+
+        if wants_sse and not once:
+            raw_timeout = (query.get("timeout") or ["5"])[0].strip()
+            try:
+                timeout = float(raw_timeout) if raw_timeout else 5.0
+            except ValueError:
+                raise ValueError("timeout must be a number")
+            if timeout != timeout or timeout <= 0.0 or timeout == float("inf"):
+                raise ValueError("timeout must be a finite positive number")
+            if not events:
+                events, latest_seq = self.bridge.trace.wait_for_events(
+                    latest_seq, timeout=timeout, limit=limit
+                )
+                cursor_out = str(events[-1][0] if events else latest_seq)
+            payload = self._format_sse_events(events, empty_comment="keepalive")
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Trace-Cursor", cursor_out)
+            self._apply_cors_headers()
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+
+        if wants_sse:
+            payload = self._format_sse_events(events, empty_comment="no-events")
+            ctype = "text/event-stream; charset=utf-8"
+        else:
+            payload = "".join(
+                json.dumps(rec, sort_keys=True, allow_nan=False) + "\n"
+                for _, rec in events
+            ).encode("utf-8")
+            ctype = "application/x-ndjson; charset=utf-8"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Trace-Cursor", cursor_out)
+        self._apply_cors_headers()
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        try:
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _kill_all(self) -> None:
+        body = self._body()
+        reason = body.get("reason", "operator_kill_all")
+        if not isinstance(reason, str) or not reason.strip():
+            reason = "operator_kill_all"
+        result = self.bridge.kill_all(reason=reason.strip())
+        self._json(200, result)
+
     def _create_experiment(self) -> None:
         body = self._body()
         title = str(body.get("title", "")).strip()
@@ -1655,11 +2835,38 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("command is required")
         if len(command) > 8000:
             raise ValueError("command is too long (max 8000 chars)")
-        job = self.bridge.jobs.create(
-            title, command, target, timeout_sec,
-            cwd=cwd,
-            approval_granted=body.get("approval_granted", False),
-            approver=body.get("approver", ""),
+        try:
+            job = self.bridge.jobs.create(
+                title, command, target, timeout_sec,
+                cwd=cwd,
+                approval_granted=body.get("approval_granted", False),
+                approver=body.get("approver", ""),
+            )
+        except ForbiddenError as exc:
+            err_text = str(exc)
+            tag = (
+                "approver_allowlist_required"
+                if "AI_LAB_ALLOWED_APPROVERS" in err_text
+                else ("invalid_non_human_approver" if "approver" in err_text else "human_approval_required")
+            )
+            self.bridge.trace.record(
+                component="approval_gate",
+                route_reason=err_text,
+                approval_status=tag,
+                firewall_decision="block",
+                status="blocked",
+                kill_switch_active=self.bridge.is_halted(),
+                metadata={"target": target, "command": command},
+            )
+            raise
+        self.bridge.trace.record(
+            component="orchestrator",
+            route_reason="experiment_queued",
+            approval_status="human_approved" if job.approved_by else "not_required",
+            firewall_decision="allow",
+            status="ok",
+            kill_switch_active=self.bridge.is_halted(),
+            metadata={"job_id": job.id, "target": job.target, "command": command},
         )
         self._json(201, {"ok": True, "experiment": job.public()})
 

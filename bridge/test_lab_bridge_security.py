@@ -96,10 +96,11 @@ class LabBridgeSecurityTests(unittest.TestCase):
         self.mod.SKILLS_HOME = self.skills_dir
         self._saved_env = {
             k: os.environ.get(k)
-            for k in ("AI_LAB_ALLOW_SHELL", "AI_LAB_ALLOWED_APPROVERS")
+            for k in ("AI_LAB_ALLOW_SHELL", "AI_LAB_ALLOWED_APPROVERS", "AI_LAB_ALLOWED_ORIGINS")
         }
         os.environ.pop("AI_LAB_ALLOW_SHELL", None)
         os.environ.pop("AI_LAB_ALLOWED_APPROVERS", None)
+        os.environ.pop("AI_LAB_ALLOWED_ORIGINS", None)
 
         self.token = "test-bridge-bearer-token-0123456789"
         self.closed_url = f"http://127.0.0.1:{_free_port()}"
@@ -134,6 +135,45 @@ class LabBridgeSecurityTests(unittest.TestCase):
                 os.environ[k] = v
         self.td.cleanup()
 
+    def _raw_request_full(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        headers: dict[str, str] | list[tuple[str, str]] | None = None,
+        auth: str | None = "default",
+    ) -> tuple[int, dict[str, str], bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.putrequest(method, path)
+            sent_keys: set[str] = set()
+            if headers:
+                items = list(headers.items()) if isinstance(headers, dict) else list(headers)
+                for k, v in items:
+                    conn.putheader(k, v)
+                    sent_keys.add(k.lower())
+            if "accept" not in sent_keys:
+                conn.putheader("Accept", "application/json")
+            if "authorization" not in sent_keys:
+                if auth == "default":
+                    conn.putheader("Authorization", f"Bearer {self.token}")
+                elif auth is not None:
+                    conn.putheader("Authorization", auth)
+            if body is not None:
+                if "content-type" not in sent_keys:
+                    conn.putheader("Content-Type", "application/json")
+                if "content-length" not in sent_keys:
+                    conn.putheader("Content-Length", str(len(body)))
+            conn.endheaders(body)
+            resp = conn.getresponse()
+            raw = resp.read()
+            status = resp.status
+            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+        finally:
+            conn.close()
+        return status, resp_headers, raw
+
     def _raw_request(
         self,
         method: str,
@@ -143,23 +183,9 @@ class LabBridgeSecurityTests(unittest.TestCase):
         headers: dict[str, str] | None = None,
         auth: str | None = "default",
     ) -> tuple[int, dict]:
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-        try:
-            hdrs: dict[str, str] = {"Accept": "application/json"}
-            if auth == "default":
-                hdrs["Authorization"] = f"Bearer {self.token}"
-            elif auth is not None:
-                hdrs["Authorization"] = auth
-            if body is not None:
-                hdrs["Content-Type"] = "application/json"
-            if headers:
-                hdrs.update(headers)
-            conn.request(method, path, body=body, headers=hdrs)
-            resp = conn.getresponse()
-            raw = resp.read()
-            status = resp.status
-        finally:
-            conn.close()
+        status, _, raw = self._raw_request_full(
+            method, path, body=body, headers=headers, auth=auth
+        )
         try:
             parsed = json.loads(raw.decode("utf-8")) if raw else {}
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -261,6 +287,11 @@ class LabBridgeSecurityTests(unittest.TestCase):
                 ("POST", "/api/experiments", {"command": "echo ok", "target": "cpu"}),
                 ("GET", "/api/hermes/health", None),
                 ("POST", "/api/chat", {"message": "hi"}),
+                ("GET", "/api/approvals", None),
+                ("POST", "/api/approvals", {"action_id": "a", "payload_sha256": "0" * 64}),
+                ("POST", "/api/approvals/apr_1/decide", {"decision": "reject"}),
+                ("GET", "/api/trace/stream?once=1", None),
+                ("POST", "/api/control/kill-all", {}),
             ):
                 st, _ = self._json_request(method, path, payload, auth=hdr)
                 self.assertEqual(st, 401, f"{method} {path} with {hdr!r} returned {st}")
@@ -629,6 +660,527 @@ class LabBridgeSecurityTests(unittest.TestCase):
         # Non-string skill value returns 400.
         st, body = self._json_request("POST", "/api/chat", {"message": "hi", "skill": 123})
         self.assertEqual(st, 400, body)
+
+    # -- GAP-09: Exact-origin CORS & OPTIONS preflight (never wildcard *) ---- #
+
+    def test_gap09_cors_exact_origin_and_wildcard_rejection(self) -> None:
+        # Unset env: never emit ACAO; OPTIONS with Origin rejected; OPTIONS without Origin -> 204.
+        st, hdrs, _ = self._raw_request_full("GET", "/health", headers={"Origin": "http://127.0.0.1:8080"}, auth=None)
+        self.assertEqual(st, 200)
+        self.assertNotIn("access-control-allow-origin", hdrs)
+        self.assertIn("origin", hdrs.get("vary", "").lower())
+
+        st, hdrs, _ = self._raw_request_full("OPTIONS", "/api/lab/status", headers={"Origin": "http://127.0.0.1:8080"}, auth=None)
+        self.assertEqual(st, 403)
+        self.assertNotIn("access-control-allow-origin", hdrs)
+        self.assertIn("origin", hdrs.get("vary", "").lower())
+
+        st, hdrs, _ = self._raw_request_full("OPTIONS", "/api/lab/status", auth=None)
+        self.assertEqual(st, 204)
+        self.assertNotIn("access-control-allow-origin", hdrs)
+
+        # Wildcard '*' in AI_LAB_ALLOWED_ORIGINS is strictly rejected.
+        os.environ["AI_LAB_ALLOWED_ORIGINS"] = "*"
+        for orig in ("*", "http://127.0.0.1:8080", "https://evil.example"):
+            st, hdrs, _ = self._raw_request_full("GET", "/api/lab/status", headers={"Origin": orig})
+            self.assertEqual(st, 200)
+            self.assertNotIn("access-control-allow-origin", hdrs)
+            self.assertIn("origin", hdrs.get("vary", "").lower())
+
+        # Exact allowlist reflects ONLY exact matches on GET, error responses, logs, traces, and OPTIONS.
+        os.environ["AI_LAB_ALLOWED_ORIGINS"] = (
+            "http://127.0.0.1:8080, *, http://localhost:5173, http://*.evil.test, http://127.0.0.1:9000/path"
+        )
+        for allowed in ("http://127.0.0.1:8080", "http://localhost:5173"):
+            st, hdrs, _ = self._raw_request_full("GET", "/api/approvals", headers={"Origin": allowed})
+            self.assertEqual(st, 200)
+            self.assertEqual(hdrs.get("access-control-allow-origin"), allowed)
+            self.assertIn("origin", hdrs.get("vary", "").lower())
+
+            st, hdrs, _ = self._raw_request_full(
+                "OPTIONS",
+                "/api/control/kill-all",
+                headers={
+                    "Origin": allowed,
+                    "Access-Control-Request-Method": "POST",
+                    "Access-Control-Request-Headers": "Authorization, Content-Type",
+                },
+                auth=None,
+            )
+            self.assertEqual(st, 204)
+            self.assertEqual(hdrs.get("access-control-allow-origin"), allowed)
+            self.assertIn("origin", hdrs.get("vary", "").lower())
+            self.assertIn("authorization", hdrs.get("access-control-allow-headers", "").lower())
+            self.assertIn("last-event-id", hdrs.get("access-control-allow-headers", "").lower())
+
+        # Error response (401) and trace stream also reflect exact origin cleanly.
+        st, hdrs, _ = self._raw_request_full(
+            "GET", "/api/lab/status", headers={"Origin": "http://127.0.0.1:8080"}, auth="Bearer wrong"
+        )
+        self.assertEqual(st, 401)
+        self.assertEqual(hdrs.get("access-control-allow-origin"), "http://127.0.0.1:8080")
+        self.assertIn("origin", hdrs.get("vary", "").lower())
+
+        st, hdrs, _ = self._raw_request_full(
+            "GET", "/api/trace/stream?once=1", headers={"Origin": "http://127.0.0.1:8080"}
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("access-control-allow-origin"), "http://127.0.0.1:8080")
+        self.assertIn("origin", hdrs.get("vary", "").lower())
+
+        # Near-misses, wildcards, path-bearing entries, and null are rejected.
+        rejected = (
+            "http://127.0.0.1:8080/",
+            "http://127.0.0.1:8081",
+            "https://127.0.0.1:8080",
+            "http://sub.evil.test",
+            "http://*.evil.test",
+            "http://127.0.0.1:9000",
+            "http://127.0.0.1:9000/path",
+            "null",
+            "*",
+        )
+        for bad_origin in rejected:
+            st, hdrs, _ = self._raw_request_full("GET", "/api/lab/status", headers={"Origin": bad_origin})
+            self.assertEqual(st, 200)
+            self.assertNotIn("access-control-allow-origin", hdrs, bad_origin)
+            self.assertIn("origin", hdrs.get("vary", "").lower(), bad_origin)
+
+            st, hdrs, _ = self._raw_request_full("OPTIONS", "/api/lab/status", headers={"Origin": bad_origin}, auth=None)
+            self.assertEqual(st, 403, bad_origin)
+            self.assertNotIn("access-control-allow-origin", hdrs, bad_origin)
+
+        # Duplicate Origin headers must be rejected.
+        st, hdrs, _ = self._raw_request_full(
+            "GET",
+            "/api/lab/status",
+            headers=[("Origin", "http://127.0.0.1:8080"), ("Origin", "https://evil.example")],
+        )
+        self.assertEqual(st, 200)
+        self.assertNotIn("access-control-allow-origin", hdrs)
+
+    # -- GAP-01: Empty AI_LAB_ALLOWED_APPROVERS fail-closed + unicode spoofs - #
+
+    def test_gap01_empty_allowlist_fails_closed_and_nfkc_hidden_chars_rejected(self) -> None:
+        # Unset, empty, whitespace, or comma-only allowlist must fail closed with 403.
+        for bad_env in (None, "", "   ", ",,,", "  ,  "):
+            if bad_env is None:
+                os.environ.pop("AI_LAB_ALLOWED_APPROVERS", None)
+            else:
+                os.environ["AI_LAB_ALLOWED_APPROVERS"] = bad_env
+            st, body = self._json_request(
+                "POST",
+                "/api/experiments",
+                {
+                    "title": "must-fail-closed",
+                    "command": "git push origin main",
+                    "target": "cpu",
+                    "approval_granted": True,
+                    "approver": "alice",
+                },
+            )
+            self.assertEqual(st, 403, f"env={bad_env!r} got {st} {body}")
+            self.assertIn("ai_lab_allowed_approvers", body.get("error", "").lower())
+
+        # NFKC fullwidth, zero-width/bidi hidden chars, control chars, and AutoAgent variants rejected.
+        os.environ["AI_LAB_ALLOWED_APPROVERS"] = "alice,human:songnguyet,AutoAgent,auto-agent"
+        spoofs = [
+            "AutoAgent",
+            "auto-agent",
+            "a\u200blice",       # ZWSP (Cf)
+            "alice\u202e",       # RLO bidi override (Cf)
+            "\ufeffalice",       # BOM (Cf)
+            "alice\n",           # LF (Cc)
+            "ＡutoAgent",        # fullwidth NFKC
+            "ａlice",            # fullwidth NFKC
+            "bot123",            # alpha token extraction
+            "auto1",             # alpha token extraction
+            "human:bob",         # unlisted
+        ]
+        for bad in spoofs:
+            st, body = self._json_request(
+                "POST",
+                "/api/experiments",
+                {
+                    "title": "spoof",
+                    "command": "git push origin main",
+                    "target": "cpu",
+                    "approval_granted": True,
+                    "approver": bad,
+                },
+            )
+            self.assertEqual(st, 403, f"approver={bad!r} got {st} {body}")
+
+        # Explicitly allowlisted colon-namespaced human ID passes BR-02 / GAP-01.
+        with mock.patch.object(self.mod.subprocess, "Popen") as mock_popen:
+            fake_proc = mock.MagicMock()
+            fake_proc.stdout = []
+            fake_proc.returncode = 0
+            fake_proc.wait.return_value = 0
+            fake_proc.poll.return_value = 0
+            mock_popen.return_value = fake_proc
+            st, body = self._json_request(
+                "POST",
+                "/api/experiments",
+                {
+                    "title": "human-ns",
+                    "command": "git push origin main",
+                    "target": "cpu",
+                    "approval_granted": True,
+                    "approver": "human:songnguyet",
+                },
+            )
+            self.assertEqual(st, 201, body)
+            job = self._wait_job(body["experiment"]["id"])
+            self.assertEqual(job["status"], "succeeded", job)
+
+    # -- GAP-09: Approvals create/decide/TTL/hash-mismatch/replay/loopback --- #
+
+    def test_gap09_approvals_lifecycle_ttl_hash_and_replay_guards(self) -> None:
+        # Non-loopback caller rejected with 403 on loopback-only routes.
+        handler_stub = mock.MagicMock()
+        handler_stub.client_address = ("192.168.1.55", 50000)
+        with self.assertRaises(self.mod.ForbiddenError):
+            self.mod.Handler._require_loopback(handler_stub)
+
+        # Create pending approval #1 (also verifies secret redaction in summary).
+        h1 = "a" * 64
+        st, created = self._json_request(
+            "POST",
+            "/api/approvals",
+            {
+                "action_id": "git_push_main",
+                "category": "push",
+                "summary": f"push with sk-SecretVal12345 CANARY_APR_1 token={self.token}",
+                "payload_sha256": h1,
+                "ttl_sec": 60,
+            },
+        )
+        self.assertEqual(st, 201, created)
+        a1 = created["approval"]
+        self.assertEqual(a1["status"], "pending")
+        self.assertEqual(a1["action_id"], "git_push_main")
+        self.assertEqual(a1["payload_sha256"], h1)
+        self.assertNotIn("sk-SecretVal12345", a1["summary"])
+        self.assertNotIn("CANARY_APR_1", a1["summary"])
+        self.assertNotIn(self.token, a1["summary"])
+
+        st, listed = self._json_request("GET", "/api/approvals")
+        self.assertEqual(st, 200, listed)
+        self.assertEqual(listed["object"], "list")
+        self.assertEqual(listed["counts"]["pending"], 1)
+
+        # Empty AI_LAB_ALLOWED_APPROVERS fails closed with 403.
+        os.environ.pop("AI_LAB_ALLOWED_APPROVERS", None)
+        st, body = self._json_request(
+            "POST",
+            f"/api/approvals/{a1['id']}/decide",
+            {"decision": "approve", "payload_sha256": h1, "approver_nonce": "nonce-empty", "approver": "alice"},
+        )
+        self.assertEqual(st, 403, body)
+
+        # AutoAgent, auto-agent, hidden chars, unlisted, and auto_approve rejected with 403.
+        os.environ["AI_LAB_ALLOWED_APPROVERS"] = "alice,AutoAgent"
+        for bad_approver in ("AutoAgent", "auto-agent", "a\u200blice", "bob"):
+            st, body = self._json_request(
+                "POST",
+                f"/api/approvals/{a1['id']}/decide",
+                {"decision": "approve", "payload_sha256": h1, "approver_nonce": "nonce-bad", "approver": bad_approver},
+            )
+            self.assertEqual(st, 403, f"approver={bad_approver!r} got {st} {body}")
+        st, body = self._json_request(
+            "POST",
+            f"/api/approvals/{a1['id']}/decide",
+            {
+                "decision": "approve",
+                "payload_sha256": h1,
+                "approver_nonce": "nonce-auto",
+                "approver": "alice",
+                "auto_approve": True,
+            },
+        )
+        self.assertEqual(st, 403, body)
+
+        # Invalid decision -> 400.
+        st, _ = self._json_request(
+            "POST",
+            f"/api/approvals/{a1['id']}/decide",
+            {"decision": "auto", "payload_sha256": h1, "approver_nonce": "nonce-x", "approver": "alice"},
+        )
+        self.assertEqual(st, 400)
+
+        # Mismatched payload_sha256 -> 409 (and approval stays pending).
+        st, body = self._json_request(
+            "POST",
+            f"/api/approvals/{a1['id']}/decide",
+            {"decision": "approve", "payload_sha256": "b" * 64, "approver_nonce": "nonce-mismatch", "approver": "alice"},
+        )
+        self.assertEqual(st, 409, body)
+
+        # Valid human approval -> 200 (and nonce is never echoed).
+        st, decided = self._json_request(
+            "POST",
+            f"/api/approvals/{a1['id']}/decide",
+            {"decision": "approve", "payload_sha256": h1, "approver_nonce": "nonce-reuse-1", "approver": "alice"},
+        )
+        self.assertEqual(st, 200, decided)
+        self.assertEqual(decided["approval"]["status"], "approved")
+        self.assertNotIn("nonce-reuse-1", json.dumps(decided))
+
+        # Already-decided -> 409 even with fresh nonce.
+        st, body = self._json_request(
+            "POST",
+            f"/api/approvals/{a1['id']}/decide",
+            {"decision": "reject", "payload_sha256": h1, "approver_nonce": "nonce-fresh-2", "approver": "alice"},
+        )
+        self.assertEqual(st, 409, body)
+
+        # Create approval #2 and verify nonce replay across approvals -> 409, then valid reject -> 200.
+        h2 = "c" * 64
+        st, c2 = self._json_request(
+            "POST",
+            "/api/approvals",
+            {"action_id": "deploy_prod", "category": "deploy", "summary": "deploy", "payload_sha256": h2, "ttl_sec": 60},
+        )
+        self.assertEqual(st, 201, c2)
+        a2_id = c2["approval"]["id"]
+        st, body = self._json_request(
+            "POST",
+            f"/api/approvals/{a2_id}/decide",
+            {"decision": "approve", "payload_sha256": h2, "approver_nonce": "nonce-reuse-1", "approver": "alice"},
+        )
+        self.assertEqual(st, 409, body)
+        self.assertIn("nonce", body.get("error", "").lower())
+
+        st, r2 = self._json_request(
+            "POST",
+            f"/api/approvals/{a2_id}/decide",
+            {"decision": "reject", "payload_sha256": h2, "approver_nonce": "nonce-reject-2", "approver": "alice"},
+        )
+        self.assertEqual(st, 200, r2)
+        self.assertEqual(r2["approval"]["status"], "rejected")
+
+        # TTL expiration -> auto-expires on GET /api/approvals and decide returns 409.
+        h3 = "d" * 64
+        st, c3 = self._json_request(
+            "POST",
+            "/api/approvals",
+            {"action_id": "rm_tmp", "category": "delete", "summary": "ttl test", "payload_sha256": h3, "ttl_sec": 0.15},
+        )
+        self.assertEqual(st, 201, c3)
+        a3_id = c3["approval"]["id"]
+        time.sleep(0.25)
+        st, listed = self._json_request("GET", "/api/approvals")
+        self.assertEqual(st, 200)
+        by_id = {item["id"]: item for item in listed["data"]}
+        self.assertEqual(by_id[a3_id]["status"], "expired")
+        st, body = self._json_request(
+            "POST",
+            f"/api/approvals/{a3_id}/decide",
+            {"decision": "approve", "payload_sha256": h3, "approver_nonce": "nonce-ttl-3", "approver": "alice"},
+        )
+        self.assertEqual(st, 409, body)
+
+        # Restart fail-closed: pending approval persisted before restart becomes expired.
+        h4 = "e" * 64
+        st, c4 = self._json_request(
+            "POST",
+            "/api/approvals",
+            {"action_id": "spend_gpu", "category": "spend", "summary": "restart test", "payload_sha256": h4, "ttl_sec": 300},
+        )
+        self.assertEqual(st, 201, c4)
+        a4_id = c4["approval"]["id"]
+        reloaded = self.mod.ApprovalStore(self.home, self.bridge.trace)
+        items_after, _ = reloaded.list()
+        after_map = {item["id"]: item for item in items_after}
+        self.assertEqual(after_map[a4_id]["status"], "expired")
+        self.assertEqual(after_map[a4_id]["reason"], "bridge_restarted")
+
+    # -- GAP-09: /api/trace/stream schema, cursor & secret redaction --------- #
+
+    def test_gap09_trace_stream_cursor_sse_and_secret_redaction(self) -> None:
+        required_fields = {
+            "schema_version", "trace_id", "ts", "component", "tier", "model_id",
+            "cost_usd", "budget_remaining_usd", "latency_ms", "tokens_in", "tokens_out",
+            "firewall_decision", "sensitive", "approval_status", "kill_switch_active",
+            "route_reason", "status",
+        }
+        seq1, _ = self.bridge.trace.record(
+            component="orchestrator",
+            route_reason="event_one sk-FakeKey123456",
+            approval_status="not_required",
+            firewall_decision="sanitize",
+            status="ok",
+            metadata={
+                "api_key": "raw-api-key-value",
+                "approver_nonce": "raw-nonce-secret",
+                "nested": {
+                    "password": "raw-password-val",
+                    "items": [
+                        f"Bearer {self.token}",
+                        "AIzaSyFakeGoogleKey99999",
+                        "CANARY_LEAK_TEST_01",
+                    ],
+                },
+            },
+        )
+        seq2, _ = self.bridge.trace.record(
+            component="approval_gate",
+            route_reason="event_two",
+            approval_status="human_approval_required",
+            firewall_decision="block",
+            status="blocked",
+            metadata={"note": "clean"},
+        )
+        self.assertGreater(seq2, seq1)
+
+        # JSONL snapshot (non-blocking) returns valid proto-agi-trace/1.0 records with redaction.
+        st, hdrs, raw = self._raw_request_full("GET", "/api/trace/stream")
+        self.assertEqual(st, 200)
+        self.assertIn("application/x-ndjson", hdrs.get("content-type", ""))
+        self.assertEqual(hdrs.get("x-trace-cursor"), str(seq2))
+        text = raw.decode("utf-8")
+        for leaked in (
+            "sk-FakeKey123456",
+            "raw-api-key-value",
+            "raw-nonce-secret",
+            "raw-password-val",
+            self.token,
+            "AIzaSyFakeGoogleKey99999",
+            "CANARY_LEAK_TEST_01",
+        ):
+            self.assertNotIn(leaked, text)
+        rows = [json.loads(line) for line in text.splitlines() if line.strip()]
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertTrue(required_fields.issubset(row.keys()))
+            self.assertEqual(row["schema_version"], "proto-agi-trace/1.0")
+        self.assertEqual(rows[0]["metadata"]["api_key"], "[REDACTED]")
+        self.assertEqual(rows[0]["metadata"]["approver_nonce"], "[REDACTED]")
+        self.assertEqual(rows[0]["metadata"]["nested"]["password"], "[REDACTED]")
+        self.assertEqual(rows[0]["metadata"]["nested"]["items"][0], "Bearer [REDACTED]")
+
+        # Cursor via ?since= and Last-Event-ID advances strictly without duplicates.
+        st, hdrs, raw = self._raw_request_full("GET", f"/api/trace/stream?since={seq1}")
+        self.assertEqual(st, 200)
+        rows_since = [json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(rows_since), 1)
+        self.assertEqual(rows_since[0]["metadata"]["seq"], seq2)
+
+        st, hdrs, raw = self._raw_request_full(
+            "GET",
+            "/api/trace/stream?once=1",
+            headers={"Accept": "text/event-stream", "Last-Event-ID": str(seq1)},
+        )
+        self.assertEqual(st, 200)
+        self.assertIn("text/event-stream", hdrs.get("content-type", ""))
+        sse_text = raw.decode("utf-8")
+        self.assertIn(f"id: {seq2}\n", sse_text)
+        self.assertIn("event: trace\n", sse_text)
+        self.assertNotIn(f"id: {seq1}\n", sse_text)
+
+        # Bounded SSE wait without ?once=1 finishes quickly instead of hanging forever.
+        t0 = time.monotonic()
+        st, hdrs, raw = self._raw_request_full(
+            "GET",
+            f"/api/trace/stream?timeout=0.15&since={seq2}",
+            headers={"Accept": "text/event-stream"},
+        )
+        self.assertEqual(st, 200)
+        self.assertLess(time.monotonic() - t0, 1.5)
+        self.assertIn(": keepalive", raw.decode("utf-8"))
+
+        # Malformed cursor -> 400.
+        st, _ = self._raw_request("GET", "/api/trace/stream?since=-1")
+        self.assertEqual(st, 400)
+        st, _ = self._raw_request("GET", "/api/trace/stream?since=bad_cursor")
+        self.assertEqual(st, 400)
+
+    # -- GAP-09: /api/control/kill-all stops child < 2s & blocks exec (503) -- #
+
+    def test_gap09_kill_all_terminates_sleep_child_and_blocks_subsequent_exec(self) -> None:
+        # Queue a harmless dummy sleep child process and a pending approval.
+        st, exp = self._json_request(
+            "POST",
+            "/api/experiments",
+            {"title": "dummy sleep", "command": "sleep 30", "target": "cpu", "timeout_sec": 60},
+        )
+        self.assertEqual(st, 201, exp)
+        job_id = exp["experiment"]["id"]
+
+        deadline = time.monotonic() + 5.0
+        child_pid = None
+        while time.monotonic() < deadline:
+            job = self.bridge.jobs.get(job_id)
+            if job is not None and job.status == "running" and job.proc is not None:
+                child_pid = job.proc.pid
+                break
+            time.sleep(0.05)
+        self.assertIsNotNone(child_pid, "dummy sleep child process did not start")
+        self.assertTrue(child_pid > 1)
+        os.kill(child_pid, 0)  # alive before kill-all
+
+        st, apr = self._json_request(
+            "POST",
+            "/api/approvals",
+            {"action_id": "pending_before_kill", "summary": "stop me", "payload_sha256": "f" * 64, "ttl_sec": 60},
+        )
+        self.assertEqual(st, 201, apr)
+        apr_id = apr["approval"]["id"]
+
+        # Trigger kill-all and verify < 2s SLA, halted payload, and dead child PID.
+        t0 = time.monotonic()
+        st, killed = self._json_request("POST", "/api/control/kill-all", {"reason": "test_kill"})
+        elapsed = time.monotonic() - t0
+        self.assertEqual(st, 200, killed)
+        self.assertLess(elapsed, 2.0, f"kill-all exceeded 2s SLA: {elapsed:.3f}s")
+        self.assertTrue(killed.get("ok"))
+        self.assertTrue(killed.get("halted"))
+        self.assertIsInstance(killed.get("halted_at"), str)
+        self.assertIn(child_pid, killed.get("terminated_pids", []))
+
+        # Confirm the child PID is actually gone (reaped).
+        job = self._wait_job(job_id)
+        self.assertEqual(job["status"], "cancelled")
+        self.assertEqual(job["error"], "kill_switch_engaged")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pid, 0)
+
+        # Pending approval was expired fail-closed.
+        st, listed = self._json_request("GET", "/api/approvals")
+        self.assertEqual(st, 200)
+        by_id = {item["id"]: item for item in listed["data"]}
+        self.assertEqual(by_id[apr_id]["status"], "expired")
+        self.assertEqual(by_id[apr_id]["reason"], "kill_switch_engaged")
+
+        # Subsequent mutating/exec/chat calls return 503.
+        for method, path, payload in (
+            ("POST", "/api/experiments", {"title": "after", "command": "echo nope", "target": "cpu"}),
+            ("POST", "/api/approvals", {"action_id": "after", "payload_sha256": "1" * 64}),
+            ("POST", "/api/chat", {"message": "hi"}),
+            ("POST", "/api/models/chat", {"provider": "ollama", "model": "m", "messages": [{"role": "user", "content": "hi"}]}),
+            ("POST", "/api/hermes/chat", {"message": "hi"}),
+        ):
+            st, body = self._json_request(method, path, payload)
+            self.assertEqual(st, 503, f"{method} {path} returned {st} {body}")
+
+        # No auto-rearm endpoint exists.
+        st, _ = self._json_request("POST", "/api/control/rearm", {})
+        self.assertEqual(st, 404)
+
+        # Trace contains kill_switch_engaged event.
+        st, _, raw = self._raw_request_full("GET", "/api/trace/stream")
+        self.assertEqual(st, 200)
+        rows = [json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
+        ks_rows = [r for r in rows if r["component"] == "kill_switch" and r["route_reason"] == "kill_switch_engaged"]
+        self.assertTrue(ks_rows)
+        self.assertTrue(ks_rows[-1]["kill_switch_active"])
+
+        # Restarting Bridge on the same home stays halted (persisted kill_switch.active).
+        restarted = self.mod.Bridge(self.cfg, self.home)
+        self.assertTrue(restarted.is_halted())
+        with self.assertRaises(self.mod.ServiceUnavailableError):
+            restarted.jobs.create("after restart", "echo hi", "cpu", 10)
 
 
 if __name__ == "__main__":
