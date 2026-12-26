@@ -28,6 +28,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import os
 import posixpath
 import queue
@@ -75,6 +76,11 @@ KILL_SIGKILL_WAIT_SEC = 0.5
 LOG_TAIL_DEFAULT = 24_000
 CHAT_TIMEOUT = 300
 REQUEST_READ_TIMEOUT_SEC = 2.5
+RATE_LIMIT_AUTH_BURST = 60
+RATE_LIMIT_AUTH_PER_MIN = 120.0
+RATE_LIMIT_UNAUTH_BURST = 20
+RATE_LIMIT_UNAUTH_PER_MIN = 60.0
+RATE_LIMIT_MAX_BUCKETS = 4096
 
 ALLOWED_BINARIES = frozenset({
     "echo",
@@ -154,9 +160,101 @@ _SECRET_VALUE_RE = re.compile(
 
 _BEARER_VALUE_RE = re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]+")
 _KV_SECRET_VALUE_RE = re.compile(
-    r"(?i)\b(api[_-]?key|token|secret|password|passwd)\s*([=:])\s*([^\s,;'\"]+)"
+    r"(?i)(?<![A-Za-z0-9_-])"
+    r"((?:[A-Za-z0-9_-]{0,64}[_-])?(?:api[_-]?key|token|secret|password|passwd|psk|checksum)(?:[_-]key)?)"
+    r"(\s*[=:]\s*)"
+    r"(?:\"[^\"\r\n]+\"|'[^'\r\n]+'|[^\s,;'\"]+)"
 )
 _SHA256_HEX_RE = re.compile(r"[0-9a-fA-F]{64}")
+
+
+def _parse_rate_limit_burst(name: str, default: int) -> int | None:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
+def _parse_rate_limit_per_min(name: str, default: float) -> float | None:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        return None
+    if not math.isfinite(val) or val < 0.0:
+        return None
+    return val
+
+
+class TokenBucketRateLimiter:
+    """Thread-safe per-(scope, client_ip) token-bucket rate limiter (BR-04)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._buckets: dict[tuple[str, str], tuple[float, float]] = {}
+
+    @staticmethod
+    def _limits_for(scope: str) -> tuple[int, float] | None:
+        auth_burst = _parse_rate_limit_burst("AI_LAB_RATE_LIMIT_BURST", RATE_LIMIT_AUTH_BURST)
+        auth_per_min = _parse_rate_limit_per_min("AI_LAB_RATE_LIMIT_PER_MIN", RATE_LIMIT_AUTH_PER_MIN)
+        if scope == "auth":
+            if auth_burst is None or auth_per_min is None:
+                return None
+            return auth_burst, auth_per_min
+        unauth_burst_default = (
+            min(RATE_LIMIT_UNAUTH_BURST, auth_burst) if auth_burst is not None else RATE_LIMIT_UNAUTH_BURST
+        )
+        unauth_per_min_default = (
+            min(RATE_LIMIT_UNAUTH_PER_MIN, auth_per_min) if auth_per_min is not None else RATE_LIMIT_UNAUTH_PER_MIN
+        )
+        unauth_burst = _parse_rate_limit_burst("AI_LAB_RATE_LIMIT_UNAUTH_BURST", unauth_burst_default)
+        unauth_per_min = _parse_rate_limit_per_min("AI_LAB_RATE_LIMIT_UNAUTH_PER_MIN", unauth_per_min_default)
+        if (
+            (auth_burst is None and os.environ.get("AI_LAB_RATE_LIMIT_UNAUTH_BURST") is None)
+            or (auth_per_min is None and os.environ.get("AI_LAB_RATE_LIMIT_UNAUTH_PER_MIN") is None)
+            or unauth_burst is None
+            or unauth_per_min is None
+        ):
+            return None
+        return unauth_burst, unauth_per_min
+
+    def allow(self, scope: str, client_ip: str) -> tuple[bool, int]:
+        limits = self._limits_for(scope)
+        if limits is None:
+            return False, 60
+        burst, per_min = limits
+        refill_per_sec = per_min / 60.0
+        now = time.monotonic()
+        key = (scope, client_ip or "unknown")
+        with self._lock:
+            if len(self._buckets) > RATE_LIMIT_MAX_BUCKETS:
+                stale = [k for k, (_, last) in self._buckets.items() if now - last > 120.0]
+                for k in stale:
+                    self._buckets.pop(k, None)
+                if len(self._buckets) > RATE_LIMIT_MAX_BUCKETS:
+                    excess = len(self._buckets) - (RATE_LIMIT_MAX_BUCKETS // 2)
+                    oldest = sorted(self._buckets.items(), key=lambda kv: kv[1][1])[:excess]
+                    for k, _ in oldest:
+                        self._buckets.pop(k, None)
+            prev = self._buckets.get(key)
+            if prev is None:
+                tokens = float(burst)
+            else:
+                prev_tokens, last = prev
+                elapsed = max(0.0, now - last)
+                tokens = min(float(burst), prev_tokens + elapsed * refill_per_sec)
+            if tokens >= 1.0:
+                self._buckets[key] = (tokens - 1.0, now)
+                return True, 0
+            self._buckets[key] = (tokens, now)
+            retry_after = max(1, int(math.ceil((1.0 - tokens) / refill_per_sec))) if refill_per_sec > 0.0 else 60
+            return False, retry_after
 
 
 class PayloadTooLargeError(Exception):
@@ -854,7 +952,7 @@ class Job:
     approved_by: str = ""
     proc: subprocess.Popen | None = field(default=None, repr=False, compare=False)
 
-    def public(self) -> dict[str, Any]:
+    def public(self, literal_secrets: tuple[str, ...] = ()) -> dict[str, Any]:
         size = 0
         try:
             size = os.path.getsize(self.log_path) if self.log_path else 0
@@ -862,8 +960,8 @@ class Job:
             pass
         return {
             "id": self.id,
-            "title": self.title,
-            "command": self.command,
+            "title": _redact_string(self.title, literal_secrets),
+            "command": _redact_string(self.command, literal_secrets),
             "target": self.target,
             "timeout_sec": self.timeout_sec,
             "status": self.status,
@@ -871,12 +969,12 @@ class Job:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "exit_code": self.exit_code,
-            "error": self.error,
+            "error": _redact_string(self.error, literal_secrets),
             "log_bytes": size,
         }
 
-    def to_json(self) -> dict[str, Any]:
-        data = self.public()
+    def to_json(self, literal_secrets: tuple[str, ...] = ()) -> dict[str, Any]:
+        data = self.public(literal_secrets)
         data.pop("log_bytes", None)
         data["log_path"] = self.log_path
         if self.cwd:
@@ -902,9 +1000,16 @@ class Job:
 
 
 class JobManager:
-    def __init__(self, cfg: dict[str, Any], home: Path) -> None:
+    def __init__(self, cfg: dict[str, Any], home: Path, *, literal_secrets: tuple[str, ...] = ()) -> None:
         self.cfg = cfg
         self.home = home
+        if not literal_secrets:
+            literal_secrets = (
+                str(cfg.get("token", "")),
+                str(cfg.get("hermes", {}).get("api_key", "")),
+                str(cfg.get("stack", {}).get("vllm_api_key", "")),
+            )
+        self.literal_secrets = tuple(s for s in literal_secrets if isinstance(s, str) and len(s) >= 4)
         self.logs = home / "logs"
         self.logs.mkdir(parents=True, exist_ok=True)
         self.path = home / JOBS_NAME
@@ -943,7 +1048,10 @@ class JobManager:
 
     def _save(self) -> None:
         with self.lock:
-            data = {"version": 1, "jobs": [self.jobs[j].to_json() for j in self.order[-MAX_JOBS:]]}
+            data = {
+                "version": 1,
+                "jobs": [self.jobs[j].to_json(self.literal_secrets) for j in self.order[-MAX_JOBS:]],
+            }
             tmp = self.path.with_name(self.path.name + ".tmp")
             tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
             os.chmod(tmp, 0o600)
@@ -1000,7 +1108,7 @@ class JobManager:
 
     def list(self) -> list[dict[str, Any]]:
         with self.lock:
-            return [self.jobs[j].public() for j in reversed(self.order)]
+            return [self.jobs[j].public(self.literal_secrets) for j in reversed(self.order)]
 
     def get(self, job_id: str) -> Job | None:
         with self.lock:
@@ -1008,7 +1116,7 @@ class JobManager:
 
     def alerts(self, since: float) -> list[dict[str, Any]]:
         with self.lock:
-            return [j.public() for j in self.jobs.values()
+            return [j.public(self.literal_secrets) for j in self.jobs.values()
                     if j.finished_at and j.finished_at > since][-50:]
 
     def summary(self) -> dict[str, int]:
@@ -1034,7 +1142,7 @@ class JobManager:
         except OSError:
             data = b""
             size = 0
-        return data.decode("utf-8", errors="replace"), size
+        return _redact_string(data.decode("utf-8", errors="replace"), self.literal_secrets), size
 
     @staticmethod
     def _signal_proc_group(proc: subprocess.Popen, sig: int) -> bool:
@@ -1232,10 +1340,33 @@ class JobManager:
     def _command_for(self, job: Job) -> list[str]:
         return self._command_and_cwd_for(job)[0]
 
+    def _build_job_env(self, cwd: str | None) -> dict[str, str]:
+        """Construct a minimal allowlisted subprocess environment (no parent secrets)."""
+        if cwd and os.path.isdir(cwd):
+            safe_dir = cwd
+        else:
+            safe_path = self.home / "job_env"
+            safe_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+            safe_dir = str(safe_path)
+        env = {
+            "PATH": os.environ.get("PATH") or "/usr/local/bin:/usr/bin:/bin",
+            "HOME": safe_dir,
+            "TMPDIR": safe_dir,
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        raw_lang = os.environ.get("LANG", "")
+        env["LANG"] = raw_lang if re.fullmatch(r"[A-Za-z0-9._-]+", raw_lang) else "C.UTF-8"
+        raw_lc_all = os.environ.get("LC_ALL", "")
+        if raw_lc_all and re.fullmatch(r"[A-Za-z0-9._-]+", raw_lc_all):
+            env["LC_ALL"] = raw_lc_all
+        return env
+
     def _append(self, job: Job, text: str) -> None:
+        safe_text = _redact_string(text, self.literal_secrets)
         try:
             with open(job.log_path, "a", encoding="utf-8", errors="replace") as fh:
-                fh.write(text)
+                fh.write(safe_text)
                 fh.flush()
         except OSError:
             pass
@@ -1275,10 +1406,12 @@ class JobManager:
                     job.finished_at = time.time()
                     self._save()
                 return
+        job_env = self._build_job_env(cwd)
         try:
             proc = subprocess.Popen(
                 argv,
                 cwd=cwd,
+                env=job_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
@@ -2143,7 +2276,8 @@ class Bridge:
         )
         self.trace = TraceLog(home, literal_secrets=literal_secrets)
         self.approvals = ApprovalStore(home, self.trace, literal_secrets=literal_secrets)
-        self.jobs = JobManager(cfg, home)
+        self.jobs = JobManager(cfg, home, literal_secrets=literal_secrets)
+        self.rate_limiter = TokenBucketRateLimiter()
         self._kill_lock = threading.RLock()
         self._kill_path = home / KILL_SWITCH_FILE
         self._halted = False
@@ -2401,13 +2535,23 @@ class Handler(BaseHTTPRequestHandler):
         if not _is_loopback_host(str(addr)):
             raise ForbiddenError("endpoint is restricted to loopback callers")
 
-    def _send(self, status: int, body: bytes, content_type: str = "application/json") -> None:
+    def _send(
+        self,
+        status: int,
+        body: bytes,
+        content_type: str = "application/json",
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self._apply_cors_headers()
+        if extra_headers:
+            for hdr_name, hdr_val in extra_headers.items():
+                self.send_header(hdr_name, str(hdr_val))
         if self.close_connection:
             self.send_header("Connection", "close")
         self.end_headers()
@@ -2416,16 +2560,36 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
 
-    def _json(self, status: int, payload: dict[str, Any]) -> None:
-        self._send(status, json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+    def _json(
+        self,
+        status: int,
+        payload: dict[str, Any],
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        self._send(
+            status,
+            json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            extra_headers=extra_headers,
+        )
 
-    def _error(self, status: int, message: str) -> None:
+    def _error(
+        self,
+        status: int,
+        message: str,
+        *,
+        code: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         # Close HTTP/1.1 keep-alive connections if an unread request body may remain.
         if not getattr(self, "_body_read", False):
             raw_cl = (self.headers.get("Content-Length") or "0").strip()
             if raw_cl != "0" or self.headers.get("Transfer-Encoding"):
                 self.close_connection = True
-        self._json(status, {"ok": False, "error": message})
+        payload: dict[str, Any] = {"ok": False, "error": message}
+        if code:
+            payload["code"] = code
+        self._json(status, payload, extra_headers=extra_headers)
 
     def _authorized(self) -> bool:
         header = self.headers.get("Authorization", "")
@@ -2528,7 +2692,20 @@ class Handler(BaseHTTPRequestHandler):
                     "halted": self.bridge.is_halted(),
                 })
                 return
-            if not self._authorized():
+            is_auth = self._authorized()
+            if not (is_auth and path == "/api/control/kill-all" and method == "POST"):
+                scope = "auth" if is_auth else "unauth"
+                client_ip = str(self.client_address[0]) if self.client_address else "unknown"
+                allowed, retry_after = self.bridge.rate_limiter.allow(scope, client_ip)
+                if not allowed:
+                    self._error(
+                        429,
+                        "rate limit exceeded; retry later",
+                        code="RATE_LIMITED",
+                        extra_headers={"Retry-After": str(retry_after)},
+                    )
+                    return
+            if not is_auth:
                 self._error(401, "invalid or missing bearer token")
                 return
             if raw_path.startswith("/api/hermes/") and method in {"GET", "POST"}:
@@ -2596,7 +2773,7 @@ class Handler(BaseHTTPRequestHandler):
                 if job is None:
                     self._error(404, "experiment not found")
                 else:
-                    self._json(200, job.public())
+                    self._json(200, job.public(self.bridge.jobs.literal_secrets))
                 return
             match = re.fullmatch(r"/api/experiments/([A-Za-z0-9_]+)/log", path)
             if match and method == "GET":
@@ -2922,7 +3099,7 @@ class Handler(BaseHTTPRequestHandler):
             kill_switch_active=self.bridge.is_halted(),
             metadata={"job_id": job.id, "target": job.target, "command": command},
         )
-        self._json(201, {"ok": True, "experiment": job.public()})
+        self._json(201, {"ok": True, "experiment": job.public(self.bridge.jobs.literal_secrets)})
 
     def _proxy_hermes(self, method: str, raw_path: str) -> None:
         subpath = _validate_hermes_subpath(raw_path)

@@ -102,11 +102,19 @@ class LabBridgeSecurityTests(unittest.TestCase):
         self.mod.SKILLS_HOME = self.skills_dir
         self._saved_env = {
             k: os.environ.get(k)
-            for k in ("AI_LAB_ALLOW_SHELL", "AI_LAB_ALLOWED_APPROVERS", "AI_LAB_ALLOWED_ORIGINS")
+            for k in (
+                "AI_LAB_ALLOW_SHELL",
+                "AI_LAB_ALLOWED_APPROVERS",
+                "AI_LAB_ALLOWED_ORIGINS",
+                "AI_LAB_RATE_LIMIT_BURST",
+                "AI_LAB_RATE_LIMIT_PER_MIN",
+                "AI_LAB_RATE_LIMIT_UNAUTH_BURST",
+                "AI_LAB_RATE_LIMIT_UNAUTH_PER_MIN",
+                "DUMMY_PARENT_SECRET",
+            )
         }
-        os.environ.pop("AI_LAB_ALLOW_SHELL", None)
-        os.environ.pop("AI_LAB_ALLOWED_APPROVERS", None)
-        os.environ.pop("AI_LAB_ALLOWED_ORIGINS", None)
+        for k in self._saved_env:
+            os.environ.pop(k, None)
 
         self.token = "test-bridge-bearer-token-0123456789"
         self.closed_url = f"http://127.0.0.1:{_free_port()}"
@@ -284,6 +292,9 @@ class LabBridgeSecurityTests(unittest.TestCase):
             f"Bearer  {self.token}",
             f"Bearer {self.token} ",
         ]
+        # Raise unauth burst solely for this 96-request header matrix so rate limiting doesn't mask 401 checks.
+        os.environ["AI_LAB_RATE_LIMIT_UNAUTH_BURST"] = "200"
+        os.environ["AI_LAB_RATE_LIMIT_UNAUTH_PER_MIN"] = "600"
         for hdr in bad_headers:
             for method, path, payload in (
                 ("GET", "/api/lab/status", None),
@@ -1290,6 +1301,239 @@ class LabBridgeSecurityTests(unittest.TestCase):
         self.assertTrue(restarted.is_halted())
         with self.assertRaises(self.mod.ServiceUnavailableError):
             restarted.jobs.create("after restart", "echo hi", "cpu", 10)
+
+    # -- #6: Experiment log/metadata redaction & subprocess env allowlist ---- #
+
+    def test_sec06_experiment_logs_and_metadata_redact_all_five_secrets(self) -> None:
+        hermes_key = "hermes-secret-key-0123456789"
+        self.cfg["hermes"]["api_key"] = hermes_key
+        sec_bridge = self.mod.Bridge(self.cfg, self.home / "redact_home")
+        sec_server = self.mod.Server(("127.0.0.1", 0), sec_bridge)
+        sec_port = int(sec_server.server_address[1])
+        sec_thread = threading.Thread(target=sec_server.serve_forever, daemon=True)
+        sec_thread.start()
+        try:
+            dummy_api = "sk-DummyBridgeKey123456"
+            dummy_google = "AIzaSyDummyBridgeKey99999"
+            dummy_canary = "CANARY_BR_REDACT_01"
+            dummy_env_val = "FAKE_ENV_SECRET_987654"
+            secrets = (self.token, hermes_key, dummy_api, dummy_google, dummy_canary, dummy_env_val)
+
+            cmd = (
+                f"echo {self.token} {hermes_key} {dummy_api} {dummy_google} "
+                f"{dummy_canary} env_secret={dummy_env_val}"
+            )
+            title = f"probe bridge_token={self.token} env_secret={dummy_env_val}"
+
+            conn = http.client.HTTPConnection("127.0.0.1", sec_port, timeout=5)
+            conn.request(
+                "POST",
+                "/api/experiments",
+                body=json.dumps({"title": title, "command": cmd, "target": "cpu", "timeout_sec": 10}).encode("utf-8"),
+                headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+            )
+            resp = conn.getresponse()
+            created = json.loads(resp.read().decode("utf-8"))
+            conn.close()
+            self.assertEqual(resp.status, 201, created)
+            job_id = created["experiment"]["id"]
+            for s in secrets:
+                self.assertNotIn(s, json.dumps(created), f"POST response leaked {s!r}")
+
+            deadline = time.time() + 5.0
+            detail = {}
+            while time.time() < deadline:
+                conn = http.client.HTTPConnection("127.0.0.1", sec_port, timeout=5)
+                conn.request("GET", f"/api/experiments/{job_id}", headers={"Authorization": f"Bearer {self.token}"})
+                resp = conn.getresponse()
+                detail = json.loads(resp.read().decode("utf-8"))
+                conn.close()
+                if detail.get("status") in {"succeeded", "failed", "cancelled"}:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(detail.get("status"), "succeeded", detail)
+            for s in secrets:
+                self.assertNotIn(s, json.dumps(detail), f"GET detail leaked {s!r}")
+
+            conn = http.client.HTTPConnection("127.0.0.1", sec_port, timeout=5)
+            conn.request("GET", "/api/experiments", headers={"Authorization": f"Bearer {self.token}"})
+            resp = conn.getresponse()
+            listed = resp.read().decode("utf-8")
+            conn.close()
+            self.assertEqual(resp.status, 200)
+            for s in secrets:
+                self.assertNotIn(s, listed, f"GET list leaked {s!r}")
+
+            conn = http.client.HTTPConnection("127.0.0.1", sec_port, timeout=5)
+            conn.request("GET", f"/api/experiments/{job_id}/log", headers={"Authorization": f"Bearer {self.token}"})
+            resp = conn.getresponse()
+            log_text = resp.read().decode("utf-8")
+            conn.close()
+            self.assertEqual(resp.status, 200)
+            for s in secrets:
+                self.assertNotIn(s, log_text, f"GET log leaked {s!r}")
+            self.assertIn("[REDACTED]", log_text)
+
+            # Even if a raw unredacted line already exists in the log file, log_tail() redacts it.
+            job_obj = sec_bridge.jobs.get(job_id)
+            assert job_obj is not None
+            with open(job_obj.log_path, "a", encoding="utf-8") as fh:
+                fh.write(
+                    f"legacy {self.token} {dummy_api} {dummy_google} "
+                    f"{dummy_canary} env_secret={dummy_env_val}\n"
+                )
+            tailed, _ = sec_bridge.jobs.log_tail(job_id, 24000)
+            for s in secrets:
+                self.assertNotIn(s, tailed, f"log_tail leaked legacy secret {s!r}")
+
+            # Persisted jobs.json on disk must also contain zero raw secrets.
+            jobs_json = (sec_bridge.home / self.mod.JOBS_NAME).read_text(encoding="utf-8")
+            for s in secrets:
+                self.assertNotIn(s, jobs_json, f"jobs.json leaked {s!r}")
+        finally:
+            sec_bridge.jobs.queue.join()
+            sec_server.shutdown()
+            sec_server.server_close()
+            sec_thread.join(timeout=5)
+
+    def test_sec06_subprocess_env_allowlist_excludes_parent_secrets(self) -> None:
+        parent_secret = "PARENT_SUPER_SECRET_CANARY_42"
+        os.environ["DUMMY_PARENT_SECRET"] = parent_secret
+        self.workdir.mkdir(parents=True, exist_ok=True)
+        script = self.workdir / "dump_env.py"
+        script.write_text(
+            "import json, os\nprint(json.dumps(dict(os.environ)))\n",
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {
+            "DUMMY_PARENT_SECRET": parent_secret,
+            "AI_LAB_TEST_TOKEN": "ai-lab-secret-tok",
+            "HERMES_API_KEY": "hermes-secret-val",
+            "AWS_SECRET_ACCESS_KEY": "aws-secret-val",
+            "MY_PASSWORD": "pw-secret-val",
+        }):
+            st, body = self._json_request(
+                "POST",
+                "/api/experiments",
+                {"title": "env check", "command": "python3 dump_env.py", "target": "cpu", "timeout_sec": 10},
+            )
+            self.assertEqual(st, 201, body)
+            job_id = body["experiment"]["id"]
+            job = self._wait_job(job_id)
+            self.assertEqual(job["status"], "succeeded", job)
+
+        st, hdrs, raw = self._raw_request_full("GET", f"/api/experiments/{job_id}/log")
+        self.assertEqual(st, 200)
+        log_text = raw.decode("utf-8")
+        json_line = next(ln for ln in log_text.splitlines() if ln.startswith("{"))
+        child_env = json.loads(json_line)
+
+        allowed_keys = {"PATH", "LANG", "LC_ALL", "HOME", "TMPDIR", "PYTHONNOUSERSITE", "PYTHONDONTWRITEBYTECODE"}
+        self.assertTrue(set(child_env.keys()).issubset(allowed_keys), f"unexpected env keys: {set(child_env) - allowed_keys}")
+        self.assertEqual(child_env.get("PYTHONNOUSERSITE"), "1")
+        self.assertEqual(child_env.get("PYTHONDONTWRITEBYTECODE"), "1")
+        self.assertEqual(child_env.get("HOME"), str(self.workdir.resolve()))
+        self.assertEqual(child_env.get("TMPDIR"), str(self.workdir.resolve()))
+        for forbidden_key in (
+            "DUMMY_PARENT_SECRET",
+            "AI_LAB_TEST_TOKEN",
+            "HERMES_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "MY_PASSWORD",
+        ):
+            self.assertNotIn(forbidden_key, child_env)
+        self.assertNotIn(parent_secret, log_text)
+
+    # -- #7: _KV_SECRET_VALUE_RE underscore/hyphen prefixes & benign text ---- #
+
+    def test_sec07_kv_secret_regex_redacts_prefixed_keys_in_traces_and_logs(self) -> None:
+        samples = [
+            ("env_secret=FAKE_ENV_12345", "env_secret=[REDACTED]"),
+            ("bridge_token=TOK_ABC_987", "bridge_token=[REDACTED]"),
+            ("my_api_key=KEY_XYZ_555", "my_api_key=[REDACTED]"),
+            ("db_password=PW_SECRET_777", "db_password=[REDACTED]"),
+            ("custom_secret: VAL_COLON_111", "custom_secret: [REDACTED]"),
+            ('custom_secret: "quoted secret value"', "custom_secret: [REDACTED]"),
+            ("app_psk=PSK_DEAD_BEEF", "app_psk=[REDACTED]"),
+            ("payos_checksum=CHK_0123", "payos_checksum=[REDACTED]"),
+            ("payos_checksum_key=CHKK_4567", "payos_checksum_key=[REDACTED]"),
+        ]
+        for raw, expected in samples:
+            self.assertEqual(self.mod._redact_string(raw), expected, raw)
+
+        # Benign identifiers and status lines must NOT be corrupted.
+        benign = "tokenizer: ready tokens_in=150 max_tokens=1024 secretariat: open key=normal status=ok exit=0 password_min_length=8"
+        self.assertEqual(self.mod._redact_string(benign), benign)
+
+        # Verify trace stream redacts env_secret=<val> end-to-end.
+        seq, _ = self.bridge.trace.record(
+            component="probe",
+            route_reason="env_secret=TRACE_ENV_LEAK_01 bridge_token=TRACE_TOK_02",
+            metadata={"note": "my_api_key=TRACE_API_03 db_password=TRACE_PW_04 custom_secret: TRACE_CS_05"},
+        )
+        st, _, raw = self._raw_request_full("GET", f"/api/trace/stream?since={seq - 1}&once=1")
+        self.assertEqual(st, 200)
+        trace_text = raw.decode("utf-8")
+        for leaked in ("TRACE_ENV_LEAK_01", "TRACE_TOK_02", "TRACE_API_03", "TRACE_PW_04", "TRACE_CS_05"):
+            self.assertNotIn(leaked, trace_text)
+        row = json.loads(trace_text.strip())
+        self.assertEqual(row["route_reason"], "env_secret=[REDACTED] bridge_token=[REDACTED]")
+        self.assertEqual(row["metadata"]["note"], "my_api_key=[REDACTED] db_password=[REDACTED] custom_secret: [REDACTED]")
+
+    # -- #8: BR-04 token-bucket rate limiter (429 + Retry-After + kill-all) -- #
+
+    def test_br04_rate_limiter_returns_429_recovers_and_never_blocks_health_or_kill_all(self) -> None:
+        os.environ["AI_LAB_RATE_LIMIT_BURST"] = "3"
+        os.environ["AI_LAB_RATE_LIMIT_PER_MIN"] = "120"  # 2 tokens/sec refill
+        os.environ["AI_LAB_RATE_LIMIT_UNAUTH_BURST"] = "2"
+        os.environ["AI_LAB_RATE_LIMIT_UNAUTH_PER_MIN"] = "0"
+
+        # 1. Unauth burst hits 429 with valid JSON + Retry-After after 2 requests.
+        for _ in range(2):
+            st, body = self._json_request("GET", "/api/lab/status", auth="Bearer wrong")
+            self.assertEqual(st, 401, body)
+        st, hdrs, raw = self._raw_request_full("GET", "/api/lab/status", auth="Bearer wrong")
+        self.assertEqual(st, 429)
+        self.assertTrue(hdrs.get("retry-after", "").isdigit())
+        self.assertGreaterEqual(int(hdrs["retry-after"]), 1)
+        payload = json.loads(raw.decode("utf-8"))
+        self.assertFalse(payload.get("ok"))
+        self.assertEqual(payload.get("code"), "RATE_LIMITED")
+
+        # 2. Separate auth bucket is unaffected by unauth exhaustion; hits 429 after 3 requests.
+        for _ in range(3):
+            st, body = self._json_request("GET", "/api/templates")
+            self.assertEqual(st, 200, body)
+        st, hdrs, raw = self._raw_request_full("GET", "/api/templates")
+        self.assertEqual(st, 429)
+        self.assertTrue(hdrs.get("retry-after", "").isdigit())
+        self.assertGreaterEqual(int(hdrs["retry-after"]), 1)
+        auth_429 = json.loads(raw.decode("utf-8"))
+        self.assertFalse(auth_429.get("ok"))
+        self.assertEqual(auth_429.get("code"), "RATE_LIMITED")
+
+        # 3. /health and authenticated POST /api/control/kill-all stay reachable while buckets are exhausted.
+        st, health = self._json_request("GET", "/health", auth=None)
+        self.assertEqual(st, 200, health)
+        self.assertTrue(health.get("ok"))
+
+        st, killed = self._json_request("POST", "/api/control/kill-all", {"reason": "rate_limit_emergency"})
+        self.assertEqual(st, 200, killed)
+        self.assertTrue(killed.get("halted"))
+
+        # 4. Token bucket refills and auth endpoint recovers cleanly.
+        time.sleep(0.6)
+        st, recovered = self._json_request("GET", "/api/templates")
+        self.assertEqual(st, 200, recovered)
+
+        # 5. Unauthenticated POST /api/control/kill-all is still rate-limited (429).
+        st, _ = self._json_request("POST", "/api/control/kill-all", {}, auth="Bearer wrong")
+        self.assertEqual(st, 429)
+
+        # 6. Invalid rate-limit config fails closed with 429.
+        os.environ["AI_LAB_RATE_LIMIT_BURST"] = "not-a-number"
+        st, _ = self._json_request("GET", "/api/templates")
+        self.assertEqual(st, 429)
 
 
 if __name__ == "__main__":
